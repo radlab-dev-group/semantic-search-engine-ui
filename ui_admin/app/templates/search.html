@@ -59,17 +59,24 @@
                 (initCollectionBanner) refreshes it when another collection is
                 picked, from the data-* attributes of the <option>s. -#}
             {% set active = (collections | selectattr('name', 'equalto', selected_collection) | list | first) if selected_collection else none %}
-            <div class="coll-banner{% if not active %} is-empty{% endif %}" data-collection-banner>
+            {% set is_multi = (selected_collections and selected_collections | length > 1) %}
+            <div class="coll-banner{% if not active and not is_multi %} is-empty{% endif %}" data-collection-banner>
               <span class="coll-banner__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="7" ry="2.75"/><path d="M5 6v6c0 1.52 3.13 2.75 7 2.75s7-1.23 7-2.75V6"/><path d="M5 12v6c0 1.52 3.13 2.75 7 2.75s7-1.23 7-2.75v-6"/></svg></span>
               <div class="coll-banner__body">
                 <p class="coll-banner__eyebrow">{{ t('search.banner_eyebrow') }}</p>
                 <div class="coll-banner__filled">
                   <p class="coll-banner__name">
-                    <strong data-banner-name{% if active %} title="{{ active.display_name }}"{% endif %}>{{ active.display_name if active else '' }}</strong>
-                    <span class="mono coll-banner__id" data-banner-id{% if active and active.name != active.display_name %} title="{{ active.name }}"{% else %} hidden{% endif %}>{{ active.name if active else '' }}</span>
+                    <strong data-banner-name{% if active and not is_multi %} title="{{ active.display_name }}"{% endif %}>
+                      {%- if is_multi -%}
+                        {{ t('search.multi_collections_banner', count=selected_collections | length, names=(collections | selectattr('name', 'in', selected_collections) | map(attribute='display_name') | join(', '))) }}
+                      {%- else -%}
+                        {{ active.display_name if active else '' }}
+                      {%- endif -%}
+                    </strong>
+                    <span class="mono coll-banner__id" data-banner-id{% if active and not is_multi and active.name != active.display_name %} title="{{ active.name }}"{% else %} hidden{% endif %}>{{ active.name if active and not is_multi else '' }}</span>
                   </p>
-                  <p class="coll-banner__desc{% if not (active and active.description) %} is-muted{% endif %}" data-banner-desc{% if active and active.description %} title="{{ active.description }}"{% endif %}>{{ active.description if active and active.description else t('collections.no_description') }}</p>
-                  <p class="coll-banner__meta">
+                  <p class="coll-banner__desc{% if not (active and active.description and not is_multi) %} is-muted{% endif %}" data-banner-desc{% if active and active.description and not is_multi %} title="{{ active.description }}"{% endif %}>{{ active.description if active and active.description and not is_multi else ('' if is_multi else t('collections.no_description')) }}</p>
+                  <p class="coll-banner__meta" data-banner-meta{% if is_multi %} hidden{% endif %}>
                     <span class="coll-banner__fact" data-banner-docs-wrap>
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3.5H7a1.5 1.5 0 0 0-1.5 1.5v14A1.5 1.5 0 0 0 7 20.5h10a1.5 1.5 0 0 0 1.5-1.5V8z"/><path d="M14 3.5V8h4.5"/></svg>
                       <span data-banner-docs>{{ t.plural('history.documents', documents | length) }}</span>
@@ -102,7 +109,7 @@
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/><path d="m12 9 3 3-3 3"/></svg>
                   <span>{{ t('params.toggle_short') }}</span>
                 </button>
-                <a class="btn btn--ghost btn--sm" href="/collections/manage{% if active %}?collection_name={{ active.name | urlencode }}{% endif %}" data-banner-manage title="{{ t('search.banner_documents_title') }}">{{ t('search.banner_documents') }}</a>
+                <a class="btn btn--ghost btn--sm" href="/collections/manage{% if active %}?collection_name={{ active.name | urlencode }}{% endif %}" data-banner-manage title="{{ t('search.banner_documents_title') }}" {% if is_multi %}hidden{% endif %}>{{ t('search.banner_documents') }}</a>
                 <button type="button" class="btn btn--ghost btn--sm" data-banner-change title="{{ t('search.banner_change_title') }}">{{ t('search.banner_change') }}</button>
               </div>
             </div>

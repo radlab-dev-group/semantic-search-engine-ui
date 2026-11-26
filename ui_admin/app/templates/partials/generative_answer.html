@@ -46,6 +46,23 @@
         <button type="button" class="btn btn--ghost btn--sm" data-copy="answer-body">{{ t('search.copy_answer') }}</button>
       </div>
       <div class="markdown" id="answer-body">{{ answer | markdown }}</div>
+      {% if qa_gen_results.citations %}
+        <div class="answer__citations">
+          <p class="section-title">{{ t('search.citations_title') }}</p>
+          <ul class="citations-list">
+            {% for cit in qa_gen_results.citations %}
+              <li class="citation-item">
+                <span class="badge badge--stat">[{{ cit.n or loop.index }}]</span>
+                {% if cit.collection_display_name or cit.collection_name %}
+                  <span class="badge badge--brand badge--sm">{{ cit.collection_display_name or cit.collection_name }}</span>
+                {% endif %}
+                <b>{{ cit.original_document_name or cit.document_name }}</b>
+                {% if cit.page_number %}<span class="muted">{{ t('hits.page') }} {{ cit.page_number }}</span>{% endif %}
+              </li>
+            {% endfor %}
+          </ul>
+        </div>
+      {% endif %}
       <details class="expander">
         <summary>{{ t('search.show_json') }}</summary>
         <div class="expander-body">

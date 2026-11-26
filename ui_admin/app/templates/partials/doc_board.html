@@ -37,7 +37,11 @@
           <span class="doc-board__rank">{{ loop.index }}</span>
           <div class="doc-board__main">
             <div class="doc-board__head">
-              <b class="doc-board__name" title="{{ name.value or '' }}">{{ name.value or t('board.document') }}</b>
+              <b class="doc-board__name" title="{{ name.value or '' }}">
+                {%- if row.get('collection_display_name') or row.get('collection_name') -%}
+                  <span class="badge badge--brand badge--sm hit__coll-badge">{{ row.get('collection_display_name') or row.get('collection_name') }}</span>
+                {%- endif -%}
+                {{ name.value or t('board.document') }}</b>
               {% if score is number %}
                 <span class="doc-board__score">
                   {{ '%.4f' | format(score) }}

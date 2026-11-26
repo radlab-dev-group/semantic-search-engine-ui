@@ -202,22 +202,41 @@ function initViewSwitches() {
 
 /* ------------------------------------------- results: filter by document */
 function initHitFilters() {
-  document.querySelectorAll(".doc-filter").forEach((group) => {
-    const root = group.closest("[data-view-switch]") || document;
-    const chips = Array.from(group.querySelectorAll("[data-hit-filter]"));
-    chips.forEach((chip) =>
+  document.querySelectorAll("[data-view-switch]").forEach((root) => {
+    let activeDoc = "";
+    let activeColl = "";
+
+    const applyHitVisibility = () => {
+      root.querySelectorAll("[data-hit]").forEach((hit) => {
+        const matchDoc = !activeDoc || hit.dataset.doc === activeDoc;
+        const matchColl = !activeColl || hit.dataset.coll === activeColl;
+        hit.hidden = !(matchDoc && matchColl);
+      });
+    };
+
+    root.querySelectorAll(".doc-filter [data-hit-filter]").forEach((chip, _, all) => {
       chip.addEventListener("click", () => {
-        const doc = chip.dataset.hitFilter;
-        chips.forEach((other) => {
+        activeDoc = chip.dataset.hitFilter || "";
+        all.forEach((other) => {
           const active = other === chip;
           other.classList.toggle("is-active", active);
           other.setAttribute("aria-pressed", String(active));
         });
-        root.querySelectorAll("[data-hit]").forEach((hit) => {
-          hit.hidden = Boolean(doc) && hit.dataset.doc !== doc;
+        applyHitVisibility();
+      });
+    });
+
+    root.querySelectorAll(".coll-filter [data-hit-coll-filter]").forEach((chip, _, all) => {
+      chip.addEventListener("click", () => {
+        activeColl = chip.dataset.hitCollFilter || "";
+        all.forEach((other) => {
+          const active = other === chip;
+          other.classList.toggle("is-active", active);
+          other.setAttribute("aria-pressed", String(active));
         });
-      })
-    );
+        applyHitVisibility();
+      });
+    });
   });
 
   document.querySelectorAll("[data-hits]").forEach((list) => {
@@ -939,24 +958,175 @@ function updateCollectionBanner(select, documentsCount = null) {
   }
 }
 
+function updateMultiCollectionBanner() {
+  const banner = document.querySelector("[data-collection-banner]");
+  if (!banner) return;
+  const select = document.querySelector("[data-params] select[name='collection_name']");
+  const checkedBoxes = Array.from(document.querySelectorAll("[data-coll-list] input[name='collection_names']:checked"));
+  const multiModeGroup = document.querySelector("[data-multi-coll-mode-group]");
+
+  if (multiModeGroup) {
+    multiModeGroup.hidden = checkedBoxes.length <= 1;
+  }
+
+  if (checkedBoxes.length > 1) {
+    banner.classList.remove("is-empty");
+    const nameEl = banner.querySelector("[data-banner-name]");
+    const names = checkedBoxes.map((cb) => cb.dataset.display || cb.value);
+    const count = checkedBoxes.length;
+    if (nameEl) {
+      nameEl.textContent = t("multi_collections_banner", { count, names: names.join(", ") }, `Searched collections (${count}): ${names.join(", ")}`);
+      nameEl.removeAttribute("title");
+    }
+    const idEl = banner.querySelector("[data-banner-id]");
+    if (idEl) idEl.hidden = true;
+    const descEl = banner.querySelector("[data-banner-desc]");
+    if (descEl) {
+      descEl.textContent = "";
+      descEl.classList.add("is-muted");
+    }
+    const metaWrap = banner.querySelector("[data-banner-meta]");
+    if (metaWrap) metaWrap.hidden = true;
+    const manageBtn = banner.querySelector("[data-banner-manage]");
+    if (manageBtn) manageBtn.hidden = true;
+
+    if (select && checkedBoxes[0]) {
+      if (select.value !== checkedBoxes[0].value) {
+        select.value = checkedBoxes[0].value;
+      }
+    }
+    return;
+  }
+
+  const metaWrap = banner.querySelector("[data-banner-meta]");
+  if (metaWrap) metaWrap.hidden = false;
+  const manageBtn = banner.querySelector("[data-banner-manage]");
+  if (manageBtn) manageBtn.hidden = false;
+
+  if (checkedBoxes.length === 1) {
+    const cb = checkedBoxes[0];
+    if (select && select.value !== cb.value) {
+      select.value = cb.value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    updateCollectionBanner(select);
+  } else if (checkedBoxes.length === 0) {
+    if (select) {
+      select.value = "";
+    }
+    banner.classList.add("is-empty");
+  } else {
+    updateCollectionBanner(select);
+  }
+}
+
+function initMultiCollectionSelector() {
+  const picker = document.querySelector("[data-coll-picker]");
+  if (!picker) return;
+
+  const search = picker.querySelector("[data-coll-filter]");
+  const selectAllBtn = picker.querySelector("[data-coll-select-all]");
+  const clearBtn = picker.querySelector("[data-coll-clear]");
+  const status = picker.querySelector("[data-coll-status]");
+
+  const updateCollStatus = () => {
+    const allBoxes = Array.from(picker.querySelectorAll("input[name='collection_names']"));
+    const checked = allBoxes.filter((cb) => cb.checked);
+    const query = search ? search.value.trim() : "";
+    const visible = picker.querySelectorAll(".coll-picker-item:not([hidden])").length;
+    picker.classList.toggle("has-selection", checked.length > 0);
+
+    if (status) {
+      if (!allBoxes.length) {
+        status.textContent = t("picker_empty", {}, "No items.");
+      } else if (query && !visible) {
+        status.textContent = t("picker_nomatch", { query }, `Nothing matches “${query}”.`);
+      } else if (checked.length) {
+        status.textContent = t("picker_selected", { n: checked.length, total: allBoxes.length }, `${checked.length} of ${allBoxes.length} selected`);
+      } else {
+        status.textContent = t("picker_all", { n: allBoxes.length }, `No filter (${allBoxes.length})`);
+      }
+    }
+    updateMultiCollectionBanner();
+  };
+
+  const filter = () => {
+    const words = (search ? search.value : "").toLowerCase().split(/\s+/).filter(Boolean);
+    picker.querySelectorAll(".coll-picker-item").forEach((item) => {
+      const title = (item.dataset.collTitle || "").toLowerCase();
+      const name = (item.dataset.collName || "").toLowerCase();
+      const combined = `${title} ${name}`;
+      item.hidden = !words.every((w) => combined.includes(w));
+    });
+    updateCollStatus();
+  };
+
+  if (search) {
+    search.addEventListener("input", filter);
+    search.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") e.preventDefault();
+      if (e.key === "Escape" && search.value) {
+        e.preventDefault();
+        search.value = "";
+        filter();
+      }
+    });
+  }
+
+  if (selectAllBtn) {
+    selectAllBtn.addEventListener("click", () => {
+      picker.querySelectorAll(".coll-picker-item:not([hidden]) input[name='collection_names']").forEach((cb) => {
+        cb.checked = true;
+      });
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+      updateCollStatus();
+    });
+  }
+
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => {
+      picker.querySelectorAll("input[name='collection_names']").forEach((cb) => {
+        cb.checked = false;
+      });
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+      updateCollStatus();
+    });
+  }
+
+  picker.addEventListener("change", (e) => {
+    if (e.target && e.target.name === "collection_names") {
+      updateCollStatus();
+    }
+  });
+
+  updateCollStatus();
+}
+
 function initCollectionBanner() {
   const banner = document.querySelector("[data-collection-banner]");
   if (!banner) return;
   const select = document.querySelector("[data-params] select[name='collection_name']");
-  // The remembered collection may differ from the one the server rendered
-  updateCollectionBanner(select);
+  const checkedBoxes = Array.from(document.querySelectorAll("[data-coll-list] input[name='collection_names']:checked"));
+  if (checkedBoxes.length > 0) {
+    updateMultiCollectionBanner();
+  } else {
+    updateCollectionBanner(select);
+  }
 
   const change = banner.querySelector("[data-banner-change]");
-  if (change && select) {
+  if (change) {
     change.addEventListener("click", () => {
       const layout = document.querySelector(".search-layout");
       if (layout && layout.classList.contains("is-params-collapsed")) {
         setParamsCollapsed(layout, false, true);
       }
-      const group = select.closest("details");
+      const target = document.querySelector("[data-coll-picker]") || select;
+      const group = target ? target.closest("details") : null;
       if (group) group.open = true;
-      select.scrollIntoView({ behavior: "smooth", block: "center" });
-      select.focus({ preventScroll: true });
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        (target.querySelector("input") || target).focus({ preventScroll: true });
+      }
     });
   }
 }

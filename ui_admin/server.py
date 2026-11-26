@@ -2090,9 +2090,21 @@ def search_page(request: Request):
         # "Clear" empties the question and the instruction, other options stay
         params.values.pop("prompt", None)
         set_state(request, **{LAST_SEARCH_PARAMS: params.values or None})
-    collection_name = request.query_params.get("collection_name") or params.value(
-        "collection_name", ""
-    )
+
+    query_coll = request.query_params.get("collection_name")
+    remembered_colls = params.values.get("collection_names") or []
+    if query_coll:
+        selected_collections = [query_coll]
+        collection_name = query_coll
+    elif remembered_colls:
+        selected_collections = [c for c in remembered_colls if c]
+        collection_name = selected_collections[0] if selected_collections else params.value("collection_name", "")
+    else:
+        collection_name = params.value("collection_name", "")
+        selected_collections = [collection_name] if collection_name else []
+
+    multi_collection_mode = params.value("multi_collection_mode", "global_limit")
+
     token = get_token(request)
     data = fetch_page_context(token, collection_name)
     if "error" in data:
@@ -2103,6 +2115,8 @@ def search_page(request: Request):
         request,
         "search.html",
         selected_collection=collection_name,
+        selected_collections=selected_collections,
+        multi_collection_mode=multi_collection_mode,
         prompt=params.value("prompt", ""),
         search_params=params.for_collection(collection_name),
         history=fetch_search_history(token, collection_name),
@@ -2197,12 +2211,24 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
 
     token = get_token(request)
     t = translator(request)
+    raw_coll_names = form.getlist("collection_names")
+    collection_names = [c for c in raw_coll_names if isinstance(c, str) and c.strip()]
     collection_name = form.get("collection_name", "")
+    if not collection_names and collection_name:
+        collection_names = [collection_name]
+    elif collection_names and not collection_name:
+        collection_name = collection_names[0]
+
+    multi_collection_mode = form.get("multi_collection_mode", "global_limit")
+    if multi_collection_mode not in ("per_collection", "global_limit"):
+        multi_collection_mode = "global_limit"
+
     question = form.get("question", "")
     prompt = form.get("prompt", "")
 
     options = parse_search_form(form)
     search_options = options["search_options"]
+    search_options["multi_collection_mode"] = multi_collection_mode
     answer_options = options["answer_options"]
     run_models_options = options["run_models_options"]
     # The sidebar keeps the chosen options instead of the defaults
@@ -2216,6 +2242,8 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
             request,
             "search.html",
             selected_collection=collection_name,
+            selected_collections=collection_names,
+            multi_collection_mode=multi_collection_mode,
             question=question,
             prompt=prompt,
             search_params=search_params,
@@ -2229,9 +2257,10 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
 
     results = sse_api_engine.search_answer_with_options(
         token=token,
-        collection_name=collection_name,
+        collection_name=collection_names if len(collection_names) > 1 else collection_name,
         question=question,
         options=search_options,
+        multi_collection_mode=multi_collection_mode,
     )
     if results.get("status") is False:
         return render_api_error(request, results)

@@ -101,8 +101,8 @@
       </span>
     </summary>
     <div class="pgroup__body">
-      <label for="collection_name">{{ t('params.collection_name') }}</label>
-      <select id="collection_name" name="collection_name" required>
+      <label id="collection_names-label" for="collection_filter_input">{{ t('params.collections_select_label') }}</label>
+      <select id="collection_name" name="collection_name" class="picker-native" tabindex="-1" aria-hidden="true">
         <option value="" disabled {% if not selected_collection %}selected{% endif %}>{{ t('params.choose_collection') }}</option>
         {#- data-description / data-created / data-embedder / data-reranker feed the collection banner of the
             query console (app.js, initCollectionBanner) -#}
@@ -110,6 +110,52 @@
           <option value="{{ coll.name }}" {% if coll.name == selected_collection %}selected{% endif %} data-description="{{ coll.description }}" data-created="{{ coll.created_on }}" data-embedder="{{ coll.model_embedder or '' }}" data-reranker="{{ coll.model_reranker or '' }}">{{ coll.display_name }}</option>
         {% endfor %}
       </select>
+
+      <div class="coll-picker picker" data-coll-picker>
+        <div class="coll-picker-bar">
+          <input type="search" id="collection_filter_input" class="picker__search" data-coll-filter placeholder="{{ t('picker.search') }}" aria-label="{{ t('picker.search') }}">
+          <div class="coll-select-actions">
+            <button type="button" class="btn btn--ghost btn--xs" data-coll-select-all>{{ t('params.select_all_collections') }}</button>
+            <button type="button" class="btn btn--ghost btn--xs" data-coll-clear>{{ t('params.clear_all_collections') }}</button>
+          </div>
+        </div>
+        <div class="picker__list" role="group" aria-labelledby="collection_names-label" data-coll-list>
+          {% for coll in collections %}
+            {% set is_selected = (sp.selected('collection_names', coll.name) if (sp and 'collection_names' in sp.values) else (coll.name in (selected_collections or [selected_collection]))) %}
+            <label class="coll-picker-item" data-coll-name="{{ coll.name }}" data-coll-title="{{ coll.display_name }}">
+              <input type="checkbox" name="collection_names" value="{{ coll.name }}"
+                     {% if is_selected %}checked{% endif %}
+                     data-description="{{ coll.description }}"
+                     data-created="{{ coll.created_on }}"
+                     data-embedder="{{ coll.model_embedder or '' }}"
+                     data-reranker="{{ coll.model_reranker or '' }}"
+                     data-display="{{ coll.display_name }}">
+              <span class="coll-picker-title" title="{{ coll.display_name }}">{{ coll.display_name }}</span>
+            </label>
+          {% endfor %}
+        </div>
+        <p class="picker__status" data-coll-status></p>
+      </div>
+
+      <div class="multi-coll-mode-group" data-multi-coll-mode-group {% if not (selected_collections and selected_collections | length > 1) %}hidden{% endif %}>
+        <label class="form-label">{{ t('params.multi_collection_mode_label') }}</label>
+        <div class="radio-row">
+          <label class="chunk-mode__opt">
+            <input type="radio" name="multi_collection_mode" value="per_collection" {% if val('multi_collection_mode', multi_collection_mode or 'global_limit') == 'per_collection' %}checked{% endif %}>
+            <span class="chunk-mode__text">
+              <span class="chunk-mode__title">{{ t('params.mode_per_collection') }}</span>
+              <span class="chunk-mode__desc">{{ t('params.mode_per_collection_desc') }}</span>
+            </span>
+          </label>
+          <label class="chunk-mode__opt">
+            <input type="radio" name="multi_collection_mode" value="global_limit" {% if val('multi_collection_mode', multi_collection_mode or 'global_limit') == 'global_limit' %}checked{% endif %}>
+            <span class="chunk-mode__text">
+              <span class="chunk-mode__title">{{ t('params.mode_global_limit') }}</span>
+              <span class="chunk-mode__desc">{{ t('params.mode_global_limit_desc') }}</span>
+            </span>
+          </label>
+        </div>
+      </div>
 
       <label for="results_count">{{ t('params.results_count') }} <span class="muted">(1–{{ constants.MAX_RESULTS_LIMIT }})</span></label>
       <div class="num-stepper" data-stepper>

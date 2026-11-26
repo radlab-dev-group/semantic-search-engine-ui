@@ -409,16 +409,33 @@ class SemanticSearchEngineAPI(BaseApiInterface):
         return response
 
     def search_answer_with_options(
-        self, token: str, collection_name: str, question: str, options: dict
+        self,
+        token: str,
+        collection_name: str | list[str],
+        question: str,
+        options: dict,
+        multi_collection_mode: str = "global_limit",
     ):
         options = dict(options)
         options["convert_to_display"] = True
-        data = {
-            "collection_name": collection_name,
-            "query_str": question,
-            "options": json.dumps(options),
-            "ignore_question_lang_detect": True,
-        }
+        options["multi_collection_mode"] = multi_collection_mode
+        if isinstance(collection_name, (list, tuple)):
+            coll_list = list(collection_name)
+            primary_name = coll_list[0] if coll_list else ""
+            data = {
+                "collection_name": primary_name,
+                "collection_names": json.dumps(coll_list),
+                "query_str": question,
+                "options": json.dumps(options),
+                "ignore_question_lang_detect": True,
+            }
+        else:
+            data = {
+                "collection_name": collection_name,
+                "query_str": question,
+                "options": json.dumps(options),
+                "ignore_question_lang_detect": True,
+            }
         response = self.general_call_post(
             token=token,
             api_call_url=self._api_host,

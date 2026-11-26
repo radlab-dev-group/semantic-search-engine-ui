@@ -21,7 +21,7 @@ _md = MarkdownIt(
     "commonmark", {"html": False, "linkify": False, "typographer": False}
 ).enable("table")
 
-CITATION_RE = re.compile(r"\s?\[([^\[\]\n]{1,240})\]")
+CITATION_RE = re.compile(r"\s?\[(?:(\[[^\]\n]+\][^\]\n]*)|([^\[\]\n]{1,240}))\]")
 PLACEHOLDER = "⁣FN{}⁣"
 PLACEHOLDER_RE = re.compile(r"⁣FN(\d+)(?::(\d+))?⁣")
 
@@ -37,6 +37,8 @@ class Fragment:
     citation_number: int | None = None
     chunk: int | None = None
     result_id: int | None = None
+    collection_name: str | None = None
+    collection_display_name: str | None = None
 
 
 @dataclass
@@ -44,6 +46,8 @@ class SourceGroup:
     n: int
     name: str
     fragments: list[Fragment] = field(default_factory=list)
+    collection_name: str | None = None
+    collection_display_name: str | None = None
 
     @property
     def best(self) -> Fragment:
@@ -54,11 +58,26 @@ class SourceGroup:
         return sorted({f.page for f in self.fragments if f.page is not None})
 
     def as_dict(self) -> dict[str, Any]:
+        coll_name = self.collection_name or (
+            self.best.collection_name if self.fragments else None
+        )
+        coll_disp = self.collection_display_name or (
+            self.best.collection_display_name if self.fragments else None
+        )
+        if not coll_disp and self.name.startswith("[") and "]" in self.name:
+            coll_disp = self.name[1 : self.name.index("]")].strip()
+        display_name = self.name
+        if self.name.startswith("[") and "] " in self.name:
+            display_name = self.name[self.name.index("] ") + 2 :]
+
         return {
             "n": self.n,
             "name": self.name,
-            "stem": stem(self.name),
-            "filetype": filetype(self.name),
+            "display_name": display_name,
+            "collection_name": coll_name,
+            "collection_display_name": coll_disp,
+            "stem": stem(display_name),
+            "filetype": filetype(display_name),
             "pages": self.pages,
             "page": self.best.page,
             "quote": self.best.text,
@@ -74,6 +93,8 @@ class SourceGroup:
                     "right": f.right,
                     "score": f.score,
                     "citation_number": f.citation_number,
+                    "collection_name": f.collection_name,
+                    "collection_display_name": f.collection_display_name,
                 }
                 for idx, f in enumerate(self.fragments)
             ],
@@ -91,7 +112,11 @@ def filetype(name: str) -> str:
 
 def _norm(text: str) -> str:
     text = unicodedata.normalize("NFKC", text).lower()
-    text = stem(text.strip().strip("\"„”'«»").strip())
+    text = re.sub(
+        r"\[\s*(?:kolekcja|collection\s*:)?\s*[^\]]+\]", "", text, flags=re.I
+    )
+    text = re.sub(r"^(?:kolekcja|collection)\s*:\s*", "", text, flags=re.I)
+    text = stem(text.strip().strip("\"„”'«»[]").strip())
     return re.sub(r"[\s_\-–—]+", " ", text).strip()
 
 
@@ -170,6 +195,8 @@ def extract_state_results(state: Any) -> tuple[list[Fragment], int | None, bool]
                 citation_number=cit_n,
                 chunk=chunk_num,
                 result_id=rid,
+                collection_name=item.get("collection_name"),
+                collection_display_name=item.get("collection_display_name"),
             )
         )
     answer = rag.get("sse_answer") or {}
@@ -190,6 +217,10 @@ def extract_results(
 
 
 def _match(candidate: str, names: list[str]) -> str | None:
+    cand_raw = candidate.strip().strip("[]").strip()
+    for name in names:
+        if name.strip().strip("[]").strip().lower() == cand_raw.lower():
+            return name
     c = _norm(candidate)
     if len(c) < 3:
         return None
@@ -235,7 +266,8 @@ def build_answer(text: str, fragments: list[Fragment]) -> dict[str, Any]:
         return None
 
     def replace(m: re.Match[str]) -> str:
-        parts = [p for p in re.split(r";|\]\s*\[", m.group(1)) if p.strip()]
+        raw_content = m.group(1) or m.group(2) or ""
+        parts = [p for p in re.split(r";|\]\s*\[", raw_content) if p.strip()]
         found = [resolve_part(p) for p in parts]
         valid = [r for r in found if r is not None]
         if not valid:
@@ -257,7 +289,13 @@ def build_answer(text: str, fragments: list[Fragment]) -> dict[str, Any]:
     for name in names:
         number_for(name)
     groups = [
-        SourceGroup(n=order.index(name) + 1, name=name, fragments=by_doc[name])
+        SourceGroup(
+            n=order.index(name) + 1,
+            name=name,
+            fragments=by_doc[name],
+            collection_name=by_doc[name][0].collection_name if by_doc[name] else None,
+            collection_display_name=by_doc[name][0].collection_display_name if by_doc[name] else None,
+        )
         for name in order
     ]
     group_by_n = {g.n: g for g in groups}
@@ -283,7 +321,10 @@ def build_answer(text: str, fragments: list[Fragment]) -> dict[str, Any]:
                     f" ({len(g.fragments)} fragm.)" if len(g.fragments) > 1 else ""
                 )
             )
-            label = html.escape(f"{g.n}: {stem(g.name)}{page_info}{chunk_info}")
+            doc_label = stem(g.as_dict().get("display_name", g.name))
+            if g.collection_display_name:
+                doc_label = f"[{g.collection_display_name}] {doc_label}"
+            label = html.escape(f"{g.n}: {doc_label}{page_info}{chunk_info}")
         else:
             label = str(n)
         frag_attr = f' data-fn-frag="{frag_idx}"' if frag_idx is not None else ""
