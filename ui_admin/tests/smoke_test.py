@@ -70,8 +70,31 @@ os.environ["UI_CONFIG_PATH"] = str(config_file)
 
 from fastapi.testclient import TestClient  # noqa: E402
 import server  # noqa: E402
+from core.answers import Fragment, build_answer  # noqa: E402
 
 FAILURES = []
+
+MULTI_COLLECTION_KEYS = (
+    "params.collections_select_label",
+    "params.select_all_collections",
+    "params.clear_all_collections",
+    "params.multi_collection_mode_label",
+    "params.mode_per_collection",
+    "params.mode_per_collection_desc",
+    "params.mode_global_limit",
+    "params.mode_global_limit_desc",
+    "params.filters_multi_hint",
+    "search.multi_collections_banner",
+    "search.collection_origin",
+    "search.citations_title",
+    "search.error_no_collection",
+    "hits.all_collections",
+    "hits.filter_coll_label",
+    "board.collection",
+    "board.collection_id",
+    "board.original_document",
+    "js.multi_collections_banner",
+)
 
 
 def check(name: str, condition: bool, extra: str = "") -> None:
@@ -102,6 +125,18 @@ def check_i18n(client) -> None:
         "pl and en translations have the same keys",
         set(en) == set(pl),
         f"only en: {sorted(set(en) - set(pl))}, only pl: {sorted(set(pl) - set(en))}",
+    )
+    check(
+        "multi-collection translation keys are present in both languages",
+        all(
+            isinstance(en.get(key), str)
+            and en.get(key)
+            and isinstance(pl.get(key), str)
+            and pl.get(key)
+            for key in MULTI_COLLECTION_KEYS
+        )
+        and all(en[key] != pl[key] for key in MULTI_COLLECTION_KEYS),
+        str([key for key in MULTI_COLLECTION_KEYS if key not in en or key not in pl]),
     )
     check(
         "polish plural forms",
@@ -263,6 +298,260 @@ def check_i18n(client) -> None:
         "",
     )
     client.cookies.delete("sse_lang")
+
+
+def check_multi_collection(client) -> None:
+    """Two collections, both aggregation modes, sources and key parity."""
+
+    def multi_post(mode: str, limit: int, *, generative: bool = True):
+        # A dict with a list value is what httpx encodes as repeated form
+        # fields -- exactly what the checkbox picker submits.
+        fields = {
+            "collection_name": "user_col",
+            "collection_names": ["user_col", "user_strict"],
+            "question": "pytanie o dwie kolekcje",
+            "results_count": str(limit),
+            "multi_collection_mode": mode,
+            # Collection-scoped filters must be dropped before the engine call.
+            "categories": "A",
+            "documents": "doc-a.pdf",
+        }
+        if generative:
+            fields.update(
+                {"use_qa_generative": "on", "qa_gen_model": "llama-8b"}
+            )
+        return client.post("/search", data=fields)
+
+    # --- Option (a): a pool of results from each collection ---------------- #
+    per_coll = multi_post("per_collection", 2)
+    per_html = per_coll.text
+    sent = last_request("POST", "api/search_with_options")
+    sent_body = sent.get("body", {})
+    sent_options = json.loads(sent_body.get("options", "{}"))
+    check(
+        "option (a) sends both collections and a per-collection mode",
+        per_coll.status_code == 200
+        and json.loads(sent_body.get("collection_names", "[]"))
+        == ["user_col", "user_strict"]
+        and sent_body.get("collection_name") == "user_col"
+        and sent_options.get("multi_collection_mode") == "per_collection"
+        and sent_options.get("max_results") == 2
+        and "categories" not in sent_options
+        and "documents" not in sent_options,
+        str(sent_body),
+    )
+    checked_a = re.search(
+        r'name="collection_names" value="user_col"[^>]*checked', per_html, re.S
+    )
+    checked_b = re.search(
+        r'name="collection_names" value="user_strict"[^>]*checked', per_html, re.S
+    )
+    mode_group_hidden = re.search(
+        r'data-multi-coll-mode-group[^>]*\shidden', per_html
+    )
+    check(
+        "two selected collections reveal the mode radios and remember selection",
+        checked_a is not None
+        and checked_b is not None
+        and 'name="multi_collection_mode" value="per_collection" checked' in per_html
+        and mode_group_hidden is None
+        and "Przeszukiwane kolekcje" not in per_html  # English is the default
+        and "Searched collections (2)" in per_html,
+        str(bool(checked_a)) + " " + str(bool(checked_b)),
+    )
+    check(
+        "option (a) shows every collection's hits, badges and quick filters",
+        'data-hit-coll-filter="user_col"' in per_html
+        and 'data-hit-coll-filter="user_strict"' in per_html
+        and 'aria-label="Filter by collection"' in per_html
+        and "All collections" in per_html
+        and "Collection: Moje dokumenty" in per_html
+        and "Collection: Sztywny podział" in per_html
+        and all(
+            f"doc-{letter}.pdf" in per_html for letter in ("a", "b", "c", "d")
+        )
+        and len(re.findall(r"data-hit data-doc=", per_html)) == 4,
+        str(re.findall(r'data-hit data-doc="([^"]*)"', per_html)),
+    )
+    check(
+        "document board has a translated collection column",
+        re.search(r">\s*Collection\s*</th>", per_html) is not None
+        and re.search(r">\s*Collection ID\s*</th>", per_html) is not None,
+        "",
+    )
+
+    generation = re.search(r'data-generate="([0-9a-f]+)"', per_html)
+    generated = client.post(
+        "/search/generate",
+        data={"generation_id": generation.group(1) if generation else ""},
+    )
+    answer_html = generated.json().get("answer_html", "")
+    check(
+        "GenAI answer shows citations and sources from both collections",
+        generated.status_code == 200
+        and "To jest odpowiedź oparta na dwóch kolekcjach" in answer_html
+        and "Sources" in answer_html
+        and "Collection: Moje dokumenty" in answer_html
+        and "Collection: Sztywny podział" in answer_html
+        and "doc-a.pdf" in answer_html
+        and "doc-c.pdf" in answer_html
+        and not UNTRANSLATED_KEY.findall(answer_html),
+        str(UNTRANSLATED_KEY.findall(answer_html)),
+    )
+
+    # --- Citation parser: one bracketed group with two collections --------- #
+    fragments = [
+        Fragment(
+            document_name="[HR] regulamin.pdf",
+            page=1,
+            text="urlop",
+            left="",
+            right="",
+            score=0.9,
+            collection_name="hr",
+            collection_display_name="HR",
+            original_document_name="regulamin.pdf",
+        ),
+        Fragment(
+            document_name="[Finanse] raport.pdf",
+            page=2,
+            text="budżet",
+            left="",
+            right="",
+            score=0.8,
+            collection_name="finance",
+            collection_display_name="Finanse",
+            original_document_name="raport.pdf",
+        ),
+    ]
+    parsed = build_answer(
+        "Informacja [[Kolekcja: HR] regulamin.pdf; "
+        "[Kolekcja: Finanse] raport.pdf].",
+        fragments,
+    )
+    groups = parsed["groups"]
+    check(
+        "collection-qualified citations resolve to both source groups",
+        'data-fn="1"' in parsed["html"]
+        and 'data-fn="2"' in parsed["html"]
+        and len(groups) == 2
+        and [g["collection_name"] for g in groups] == ["hr", "finance"]
+        and [g["original_document_name"] for g in groups]
+        == ["regulamin.pdf", "raport.pdf"],
+        str(groups),
+    )
+
+    # --- Option (b): global top-K cutoff ------------------------------------ #
+    global_limit = multi_post("global_limit", 3, generative=False)
+    global_html = global_limit.text
+    sent = last_request("POST", "api/search_with_options")
+    sent_options = json.loads(sent.get("body", {}).get("options", "{}"))
+    hit_docs = re.findall(r'data-hit data-doc="([^"]*)"', global_html)
+    check(
+        "option (b) globally sorts and cuts results to max_results",
+        global_limit.status_code == 200
+        and sent_options.get("multi_collection_mode") == "global_limit"
+        and sent_options.get("max_results") == 3
+        and len(hit_docs) == 3
+        and set(hit_docs) == {"doc-b.pdf", "doc-c.pdf", "doc-d.pdf"},
+        str(hit_docs),
+    )
+
+    # --- Remembered selection and traditional single-collection mode -------- #
+    remembered = client.get("/search").text
+    check(
+        "selected collections are remembered on the next visit",
+        re.search(
+            r'name="collection_names" value="user_col"[^>]*checked',
+            remembered,
+            re.S,
+        )
+        is not None
+        and re.search(
+            r'name="collection_names" value="user_strict"[^>]*checked',
+            remembered,
+            re.S,
+        )
+        is not None
+        and re.search(r"data-multi-coll-mode-group[^>]*\shidden", remembered)
+        is None,
+        "",
+    )
+    legacy = client.post(
+        "/search",
+        data={"collection_name": "user_col", "question": "tradycyjne pytanie"},
+    )
+    single = client.get("/search").text
+    check(
+        "legacy single collection keeps traditional behaviour",
+        legacy.status_code == 200
+        and '<option value="user_col" selected' in single
+        and re.search(
+            r'name="collection_names" value="user_col"[^>]*checked', single, re.S
+        )
+        is not None
+        and re.search(
+            r'name="collection_names" value="user_strict"[^>]*checked',
+            single,
+            re.S,
+        )
+        is None
+        and re.search(r"data-multi-coll-mode-group[^>]*\shidden", single)
+        is not None,
+        "",
+    )
+    no_collection = client.post("/search", data={"question": "pytanie"})
+    check(
+        "search without a collection shows a localized validation error",
+        no_collection.status_code == 200
+        and "Select at least one collection to search." in no_collection.text,
+        str(no_collection.status_code),
+    )
+
+    # --- Polish / English labels of the new controls ------------------------ #
+    client.cookies.set("sse_lang", "pl")
+    polish = client.get("/search").text
+    client.cookies.set("sse_lang", "en")
+    english = client.get("/search").text
+    client.cookies.delete("sse_lang")
+    check(
+        "PL and EN multi-collection labels have no untranslated keys",
+        "Wybierz kolekcje do przeszukania" in polish
+        and "Zaznacz wszystkie" in polish
+        and "Wyczyść zaznaczenie" in polish
+        and "Strategia przeszukiwania wielu kolekcji" in polish
+        and "Select collections to search" in english
+        and "Select all" in english
+        and "Global top-K cutoff" in english
+        and not UNTRANSLATED_KEY.findall(polish + english),
+        str(
+            [
+                label
+                for label, html in (
+                    *[
+                        (label, polish)
+                        for label in (
+                            "Wybierz kolekcje do przeszukania",
+                            "Zaznacz wszystkie",
+                            "Wyczyść zaznaczenie",
+                            "Strategia przeszukiwania wielu kolekcji",
+                        )
+                    ],
+                    *[
+                        (label, english)
+                        for label in (
+                            "Select collections to search",
+                            "Select all",
+                            "Global top-K cutoff",
+                        )
+                    ],
+                )
+                if label not in html
+            ]
+        )
+        + " untranslated: "
+        + str(UNTRANSLATED_KEY.findall(polish + english)),
+    )
 
 
 def check_chunking(client) -> None:
@@ -2543,6 +2832,9 @@ def main() -> int:
             response.status_code == 200 and response.json() == {"status": "ok"},
             "",
         )
+
+        # --- Multi-collection search ---------------------------------------- #
+        check_multi_collection(client)
 
         response = client.get("/logout", follow_redirects=False)
         check(

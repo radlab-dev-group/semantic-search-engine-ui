@@ -129,6 +129,118 @@ GENEATIVE_ANSWER = """## Podsumowanie
 Więcej w [dokumentacji](https://example.com/docs).
 """
 
+#: Scores and human-readable names used by the multi-collection fake.  Each
+#: collection has a distinct score range, so a global cutoff is observable by
+#: the UI smoke test and a per-collection pool keeps both collections visible.
+MULTI_COLLECTION_CONTEXT = {}
+MULTI_COLLECTION_FIXTURE = {
+    "user_col": {
+        "display_name": "Moje dokumenty",
+        "documents": [
+            ("doc-a.pdf", 0.31),
+            ("doc-b.pdf", 0.87),
+        ],
+    },
+    "user_strict": {
+        "display_name": "Sztywny podział",
+        "documents": [
+            ("doc-c.pdf", 0.62),
+            ("doc-d.pdf", 0.74),
+        ],
+    },
+}
+
+
+def _multi_collection_response(collection_ids, mode="global_limit", limit=3):
+    """Merge fake per-collection results like the real engine endpoint."""
+    hits = []
+    stats = {}
+    for index, name in enumerate(collection_ids, start=1):
+        fixture = MULTI_COLLECTION_FIXTURE[name]
+        display = fixture["display_name"]
+        for doc_name, score in fixture["documents"]:
+            document_label = f"[{display}] {doc_name}"
+            hits.append(
+                {
+                    "score": score,
+                    "text": f"Fragment z {display}: {doc_name}",
+                    "page": index,
+                    "document_name": document_label,
+                    "original_document_name": doc_name,
+                    "collection_name": name,
+                    "collection_display_name": display,
+                }
+            )
+            stats[document_label] = {
+                "score_weighted": score,
+                "pages": index,
+                "original_document_name": doc_name,
+                "collection_name": name,
+                "collection_display_name": display,
+            }
+    if mode == "global_limit":
+        hits = sorted(hits, key=lambda hit: -hit["score"])[:limit]
+    elif mode == "per_collection":
+        pooled = []
+        for name in collection_ids:
+            pooled.extend(
+                [hit for hit in hits if hit["collection_name"] == name][:limit]
+            )
+        hits = pooled
+    kept_names = {hit["document_name"] for hit in hits}
+    stats = {key: value for key, value in stats.items() if key in kept_names}
+    total = sum(value["score_weighted"] for value in stats.values()) or 1.0
+    for value in stats.values():
+        value["score_weighted_scaled"] = value["score_weighted"] / total
+    return {
+        "query_response_id": 43,
+        "results": {
+            "stats": stats,
+            "detailed_results": {
+                str(index): hit for index, hit in enumerate(hits, start=1)
+            },
+        },
+    }
+
+
+def _multi_collection_answer(collections, mode):
+    """Markdown answer with both citation forms the UI must parse."""
+    source_parts = [
+        "[[Kolekcja: {}] {}; [Kolekcja: {}] {}]".format(
+            MULTI_COLLECTION_FIXTURE[collections[0]]["display_name"],
+            MULTI_COLLECTION_FIXTURE[collections[0]]["documents"][0][0],
+            MULTI_COLLECTION_FIXTURE[collections[1]]["display_name"],
+            MULTI_COLLECTION_FIXTURE[collections[1]]["documents"][0][0],
+        )
+    ]
+    citations = [
+        {
+            "n": index,
+            "document_name": f"[{MULTI_COLLECTION_FIXTURE[name]['display_name']}] {doc_name}",
+            "original_document_name": doc_name,
+            "collection_name": name,
+            "collection_display_name": MULTI_COLLECTION_FIXTURE[name]["display_name"],
+            "page_number": index,
+            "text_str": f"Fragment z {name}",
+        }
+        for index, (name, (doc_name, _score)) in enumerate(
+            [
+                (name, MULTI_COLLECTION_FIXTURE[name]["documents"][0])
+                for name in collections
+            ],
+            start=1,
+        )
+    ]
+    return {
+        "answer": (
+            "To jest odpowiedź oparta na dwóch kolekcjach "
+            f"{source_parts[0]}. Tryb: {mode}."
+        ),
+        "generation_time": 1.25,
+        "citations": citations,
+    }
+
+
 SEARCH_RESPONSE = {
     "query_response_id": 42,
     "results": {
@@ -720,11 +832,12 @@ class MockHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b""
         content_type = self.headers.get("Content-Type", "")
         if content_type.startswith("application/x-www-form-urlencoded"):
+            parsed = parse_qs(raw.decode("utf-8"), keep_blank_values=True)
+            # Most fields are single-valued; repeated fields (the collection
+            # picker checkboxes) are kept as lists for request assertions.
             return {
-                k: v[-1]
-                for k, v in parse_qs(
-                    raw.decode("utf-8"), keep_blank_values=True
-                ).items()
+                k: (values if len(values) > 1 else values[-1])
+                for k, values in parsed.items()
             }
         if "application/json" in content_type:
             try:
@@ -1025,8 +1138,52 @@ class MockHandler(BaseHTTPRequestHandler):
                         ],
                     }
                 )
+            raw_names = body.get("collection_names")
+            try:
+                names = (
+                    json.loads(raw_names)
+                    if isinstance(raw_names, str)
+                    else list(raw_names or [])
+                )
+            except (TypeError, ValueError):
+                names = []
+            names = [name for name in names if name in MULTI_COLLECTION_FIXTURE]
+            if len(names) > 1:
+                options = {}
+                try:
+                    options = json.loads(body.get("options") or "{}")
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    limit = max(1, int(options.get("max_results") or 3))
+                except (TypeError, ValueError):
+                    limit = 3
+                mode = options.get("multi_collection_mode", "global_limit")
+                MULTI_COLLECTION_CONTEXT.update(
+                    {"collections": names, "mode": mode, "limit": limit}
+                )
+                return self._send(
+                    _ok(
+                        _multi_collection_response(
+                            names, mode=mode, limit=limit
+                        )
+                    )
+                )
+            MULTI_COLLECTION_CONTEXT.clear()
             return self._send(_ok(SEARCH_RESPONSE))
         if ep == "generative_answer":
+            if MULTI_COLLECTION_CONTEXT:
+                return self._send(
+                    _ok(
+                        {
+                            "response_id": 99,
+                            **_multi_collection_answer(
+                                MULTI_COLLECTION_CONTEXT["collections"],
+                                MULTI_COLLECTION_CONTEXT["mode"],
+                            ),
+                        }
+                    )
+                )
             return self._send(
                 _ok(
                     {
