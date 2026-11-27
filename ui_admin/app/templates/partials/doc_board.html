@@ -4,7 +4,8 @@
   whole rank mass and the remaining numeric fields as compact facts. The raw
   table stays available behind the "Table" view switch.
 #}
-{% set name_keys = ['document', 'document_name', 'name'] %}
+{% set name_keys = ['original_document_name', 'document', 'document_name', 'name'] %}
+{% set provenance_keys = ['collection_name', 'collection_display_name', 'original_document_name', 'document_name'] %}
 {% set scores = rows | map(attribute='score_weighted') | select('number') | list %}
 {% set top_score = scores | max if scores else 0 %}
 {% set total_score = scores | sum if scores else 0 %}
@@ -32,14 +33,14 @@
         {% set name = namespace(value = none) %}
         {% for key in name_keys %}{% if name.value is none and row.get(key) %}{% set name.value = row.get(key) | string %}{% endif %}{% endfor %}
         {% set score = row.get('score_weighted') %}
-        {% set facts = row | dictsort | rejectattr('0', 'in', name_keys + ['score_weighted']) | list %}
+        {% set facts = row | dictsort | rejectattr('0', 'in', name_keys + provenance_keys + ['score_weighted']) | list %}
         <li class="doc-board__row {% if loop.first %}is-best{% endif %}">
           <span class="doc-board__rank">{{ loop.index }}</span>
           <div class="doc-board__main">
             <div class="doc-board__head">
               <b class="doc-board__name" title="{{ name.value or '' }}">
                 {%- if row.get('collection_display_name') or row.get('collection_name') -%}
-                  <span class="badge badge--brand badge--sm hit__coll-badge">{{ row.get('collection_display_name') or row.get('collection_name') }}</span>
+                  <span class="badge badge--brand badge--sm hit__coll-badge">{{ t('search.collection_origin', name=(row.get('collection_display_name') or row.get('collection_name'))) }}</span>
                 {%- endif -%}
                 {{ name.value or t('board.document') }}</b>
               {% if score is number %}

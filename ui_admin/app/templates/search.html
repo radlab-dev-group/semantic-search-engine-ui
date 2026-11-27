@@ -68,7 +68,7 @@
                   <p class="coll-banner__name">
                     <strong data-banner-name{% if active and not is_multi %} title="{{ active.display_name }}"{% endif %}>
                       {%- if is_multi -%}
-                        {{ t('search.multi_collections_banner', count=selected_collections | length, names=(collections | selectattr('name', 'in', selected_collections) | map(attribute='display_name') | join(', '))) }}
+                        {{ t('search.multi_collections_banner', count=selected_collections | length, names=((selected_collection_labels if selected_collection_labels is defined else []) | join(', '))) }}
                       {%- else -%}
                         {{ active.display_name if active else '' }}
                       {%- endif -%}

@@ -18,6 +18,12 @@
   "Restore defaults" clears both the server copy and the browser copy.
 #}
 {%- set sp = search_params if search_params is defined and search_params else none -%}
+{#- The multi-collection picker belongs to the search console only; the chat
+    console still searches exactly one collection. -#}
+{%- set multi_allowed = allow_multi_collection is defined and allow_multi_collection -%}
+{%- set is_multi = selected_collections is defined and selected_collections and (selected_collections | length > 1) -%}
+{%- set fallback_coll = (selected_collection if selected_collection is defined else '') -%}
+{%- set chosen_collections = selected_collections if (selected_collections is defined and selected_collections) else ([fallback_coll] if fallback_coll else []) -%}
 {%- macro checked(name, default=false) -%}
   {%- if (sp.checked(name, default) if sp else default) %} checked{% endif -%}
 {%- endmacro -%}
@@ -101,8 +107,8 @@
       </span>
     </summary>
     <div class="pgroup__body">
-      <label id="collection_names-label" for="collection_filter_input">{{ t('params.collections_select_label') }}</label>
-      <select id="collection_name" name="collection_name" class="picker-native" tabindex="-1" aria-hidden="true">
+      <label {% if multi_allowed %}id="collection_names-label" for="collection_filter_input"{% else %}for="collection_name"{% endif %}>{{ t('params.collections_select_label') if multi_allowed else t('params.collection_name') }}</label>
+      <select id="collection_name" name="collection_name" {% if multi_allowed %}class="picker-native" tabindex="-1" aria-hidden="true"{% else %}required{% endif %}>
         <option value="" disabled {% if not selected_collection %}selected{% endif %}>{{ t('params.choose_collection') }}</option>
         {#- data-description / data-created / data-embedder / data-reranker feed the collection banner of the
             query console (app.js, initCollectionBanner) -#}
@@ -111,9 +117,10 @@
         {% endfor %}
       </select>
 
+      {% if multi_allowed %}
       <div class="coll-picker picker" data-coll-picker>
         <div class="coll-picker-bar">
-          <input type="search" id="collection_filter_input" class="picker__search" data-coll-filter placeholder="{{ t('picker.search') }}" aria-label="{{ t('picker.search') }}">
+          <input type="search" id="collection_filter_input" class="picker__search" data-coll-filter placeholder="{{ t('js.picker_search') }}" aria-label="{{ t('js.picker_search') }}">
           <div class="coll-select-actions">
             <button type="button" class="btn btn--ghost btn--xs" data-coll-select-all>{{ t('params.select_all_collections') }}</button>
             <button type="button" class="btn btn--ghost btn--xs" data-coll-clear>{{ t('params.clear_all_collections') }}</button>
@@ -121,23 +128,23 @@
         </div>
         <div class="picker__list" role="group" aria-labelledby="collection_names-label" data-coll-list>
           {% for coll in collections %}
-            {% set is_selected = (sp.selected('collection_names', coll.name) if (sp and 'collection_names' in sp.values) else (coll.name in (selected_collections or [selected_collection]))) %}
-            <label class="coll-picker-item" data-coll-name="{{ coll.name }}" data-coll-title="{{ coll.display_name }}">
+            {% set coll_label = coll.display_name or coll.name %}
+            <label class="coll-picker-item" data-coll-name="{{ coll.name }}" data-coll-title="{{ coll_label }}">
               <input type="checkbox" name="collection_names" value="{{ coll.name }}"
-                     {% if is_selected %}checked{% endif %}
-                     data-description="{{ coll.description }}"
-                     data-created="{{ coll.created_on }}"
+                     {% if coll.name in chosen_collections %}checked{% endif %}
+                     data-description="{{ coll.description or '' }}"
+                     data-created="{{ coll.created_on or '' }}"
                      data-embedder="{{ coll.model_embedder or '' }}"
                      data-reranker="{{ coll.model_reranker or '' }}"
-                     data-display="{{ coll.display_name }}">
-              <span class="coll-picker-title" title="{{ coll.display_name }}">{{ coll.display_name }}</span>
+                     data-display="{{ coll_label }}">
+              <span class="coll-picker-title" title="{{ coll_label }}">{{ coll_label }}</span>
             </label>
           {% endfor %}
         </div>
         <p class="picker__status" data-coll-status></p>
       </div>
 
-      <div class="multi-coll-mode-group" data-multi-coll-mode-group {% if not (selected_collections and selected_collections | length > 1) %}hidden{% endif %}>
+      <div class="multi-coll-mode-group" data-multi-coll-mode-group {% if not is_multi %}hidden{% endif %}>
         <label class="form-label">{{ t('params.multi_collection_mode_label') }}</label>
         <div class="radio-row">
           <label class="chunk-mode__opt">
@@ -156,6 +163,7 @@
           </label>
         </div>
       </div>
+      {% endif %}
 
       <label for="results_count">{{ t('params.results_count') }} <span class="muted">(1–{{ constants.MAX_RESULTS_LIMIT }})</span></label>
       <div class="num-stepper" data-stepper>
@@ -279,21 +287,24 @@
         <span class="field-slider__desc">{{ t('params.min_similarity_desc') }}</span>
       </div>
 
-      <label for="categories">{{ t('params.categories') }} <span class="muted">(<span data-count-for="categories">{{ categories | length }}</span>)</span></label>
-      <select id="categories" name="categories" multiple size="5" data-picker>
-        {% for cat in categories %}
-          <option value="{{ cat }}"{{ selected('categories', cat) }}>{{ cat }}</option>
-        {% endfor %}
-      </select>
-      <p class="muted" data-picker-hint>{{ t('params.categories_hint') }}</p>
+      <div data-coll-scoped-filters{% if is_multi %} hidden{% endif %}>
+        <label for="categories">{{ t('params.categories') }} <span class="muted">(<span data-count-for="categories">{{ categories | length }}</span>)</span></label>
+        <select id="categories" name="categories" multiple size="5" data-picker{% if is_multi %} disabled{% endif %}>
+          {% for cat in categories %}
+            <option value="{{ cat }}"{{ selected('categories', cat) }}>{{ cat }}</option>
+          {% endfor %}
+        </select>
+        <p class="muted" data-picker-hint>{{ t('params.categories_hint') }}</p>
 
-      <label for="documents">{{ t('params.documents') }} <span class="muted">(<span data-count-for="documents">{{ documents | length }}</span>)</span></label>
-      <select id="documents" name="documents" multiple size="5" data-picker>
-        {% for doc in documents %}
-          <option value="{{ doc }}"{{ selected('documents', doc) }}>{{ doc }}</option>
-        {% endfor %}
-      </select>
-      <p class="muted" data-picker-hint>{{ t('params.documents_hint') }}</p>
+        <label for="documents">{{ t('params.documents') }} <span class="muted">(<span data-count-for="documents">{{ documents | length }}</span>)</span></label>
+        <select id="documents" name="documents" multiple size="5" data-picker{% if is_multi %} disabled{% endif %}>
+          {% for doc in documents %}
+            <option value="{{ doc }}"{{ selected('documents', doc) }}>{{ doc }}</option>
+          {% endfor %}
+        </select>
+        <p class="muted" data-picker-hint>{{ t('params.documents_hint') }}</p>
+      </div>
+      <p class="muted multi-coll-hint" data-multi-coll-filters-hint{% if not is_multi %} hidden{% endif %}>{{ t('params.filters_multi_hint') }}</p>
     </div>
   </details>
 </div>

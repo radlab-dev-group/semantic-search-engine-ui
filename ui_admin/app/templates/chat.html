@@ -175,7 +175,10 @@
                                 <div class="chat-source-item{% if multi %} chat-source-item--multi{% endif %}" data-source-group="{{ g.n }}" data-active-chunk="0" data-total-chunks="{{ frags | length }}">
                                   <div class="chat-source-item__head">
                                     <span class="chat-source-item__badge">{{ g.n }}</span>
-                                    <strong class="chat-source-item__name">{{ g.name }}</strong>
+                                    {% if g.collection_display_name or g.collection_name %}
+                                      <span class="badge badge--brand badge--sm">{{ t('search.collection_origin', name=(g.collection_display_name or g.collection_name)) }}</span>
+                                    {% endif %}
+                                    <strong class="chat-source-item__name">{{ g.display_name or g.name }}</strong>
                                     {% if g.pages and g.pages | length > 1 %}
                                       <span class="chat-source-item__page">s. {{ g.pages | join(', ') }}</span>
                                     {% elif g.page %}
@@ -191,7 +194,7 @@
                                       </div>
                                     {% endif %}
                                     {% if selected_collection %}
-                                      <a href="/collections/documents/preview?collection_name={{ selected_collection | urlencode }}&document_name={{ g.name | urlencode }}{% if g.page %}#page-{{ g.page }}{% endif %}" target="_blank" rel="noopener" class="chat-source-item__preview-link" data-source-preview-link data-base-href="/collections/documents/preview?collection_name={{ selected_collection | urlencode }}&document_name={{ g.name | urlencode }}" title="{{ t('hits.open_document') }}">↗</a>
+                                      <a href="/collections/documents/preview?collection_name={{ (g.collection_name or selected_collection) | urlencode }}&document_name={{ (g.original_document_name or g.display_name or g.name) | urlencode }}{% if g.page %}#page-{{ g.page }}{% endif %}" target="_blank" rel="noopener" class="chat-source-item__preview-link" data-source-preview-link data-base-href="/collections/documents/preview?collection_name={{ (g.collection_name or selected_collection) | urlencode }}&document_name={{ (g.original_document_name or g.display_name or g.name) | urlencode }}" title="{{ t('hits.open_document') }}">↗</a>
                                     {% endif %}
                                   </div>
                                   {% if multi %}

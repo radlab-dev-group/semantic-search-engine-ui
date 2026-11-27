@@ -54,7 +54,7 @@
               <li class="citation-item">
                 <span class="badge badge--stat">[{{ cit.n or loop.index }}]</span>
                 {% if cit.collection_display_name or cit.collection_name %}
-                  <span class="badge badge--brand badge--sm">{{ cit.collection_display_name or cit.collection_name }}</span>
+                  <span class="badge badge--brand badge--sm">{{ t('search.collection_origin', name=(cit.collection_display_name or cit.collection_name)) }}</span>
                 {% endif %}
                 <b>{{ cit.original_document_name or cit.document_name }}</b>
                 {% if cit.page_number %}<span class="muted">{{ t('hits.page') }} {{ cit.page_number }}</span>{% endif %}

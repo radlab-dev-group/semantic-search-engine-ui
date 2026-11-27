@@ -23,7 +23,13 @@
     <thead>
       <tr>
         {% for column in columns %}
-          <th scope="col" class="{% if column in numeric.columns %}is-num{% endif %}{% if column in ['score', 'score_weighted'] %} is-score{% endif %}">{{ column }}</th>
+          <th scope="col" class="{% if column in numeric.columns %}is-num{% endif %}{% if column in ['score', 'score_weighted'] %} is-score{% endif %}">
+            {%- if column == 'collection_display_name' -%}{{ t('board.collection') }}
+            {%- elif column == 'collection_name' -%}{{ t('board.collection_id') }}
+            {%- elif column == 'original_document_name' -%}{{ t('board.original_document') }}
+            {%- else -%}{{ column }}
+            {%- endif -%}
+          </th>
         {% endfor %}
       </tr>
     </thead>

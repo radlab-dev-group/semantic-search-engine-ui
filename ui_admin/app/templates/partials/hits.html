@@ -12,14 +12,15 @@
     question  the query, used to highlight matching words in passages
 #}
 {% set text_keys = ['text_str', 'text', 'content', 'chunk'] %}
-{% set doc_keys = ['document_name', 'document', 'name'] %}
+{% set doc_keys = ['original_document_name', 'document_name', 'document', 'name'] %}
 {% set path_keys = ['relative_filepath', 'filepath', 'path'] %}
 {% set page_keys = ['page_number', 'page'] %}
 {% set chunk_keys = ['text_number', 'chunk_number'] %}
 {% set lang_keys = ['language', 'lang'] %}
 {% set left_keys = ['left_context'] %}
 {% set right_keys = ['right_context'] %}
-{% set known_keys = text_keys + doc_keys + path_keys + page_keys + chunk_keys + lang_keys + left_keys + right_keys + ['score', 'result_id'] %}
+{% set provenance_keys = ['collection_name', 'collection_display_name', 'original_document_name'] %}
+{% set known_keys = text_keys + doc_keys + path_keys + page_keys + chunk_keys + lang_keys + left_keys + right_keys + provenance_keys + ['score', 'result_id'] %}
 
 {#- The engine sends the context as a string; a list of chunks
     ({text_str: ...} or plain strings) is accepted as well. A macro returns
@@ -157,7 +158,7 @@
               <span class="hit__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3.5H7a1.5 1.5 0 0 0-1.5 1.5v14A1.5 1.5 0 0 0 7 20.5h10a1.5 1.5 0 0 0 1.5-1.5V8z"/><path d="M14 3.5V8h4.5M9 12.5h6M9 16h4"/></svg></span>
               <div class="hit__title">
                 {% if row.get('collection_display_name') or row.get('collection_name') %}
-                  <span class="badge badge--brand badge--sm hit__coll-badge">{{ row.get('collection_display_name') or row.get('collection_name') }}</span>
+                  <span class="badge badge--brand badge--sm hit__coll-badge">{{ t('search.collection_origin', name=(row.get('collection_display_name') or row.get('collection_name'))) }}</span>
                 {% endif %}
                 <b title="{{ f.path or f.doc or '' }}">{{ f.doc or t('hits.passage') }}</b>
                 <ul class="hit__meta">
