@@ -737,9 +737,18 @@ function groupKey(group) {
 
 function snapshotParams(panel) {
   const fields = {};
-  paramsFields(panel).forEach((field) => {
+  const allFields = paramsFields(panel);
+  allFields.forEach((field) => {
     if (field.type === "checkbox") {
-      fields[field.name] = field.checked;
+      // A group of checkboxes (the collection picker) remembers the list of
+      // checked values, not the state of its last checkbox.
+      const group = allFields.filter(
+        (other) => other.type === "checkbox" && other.name === field.name
+      );
+      fields[field.name] =
+        group.length > 1
+          ? group.filter((other) => other.checked).map((other) => other.value)
+          : field.checked;
     } else if (field.multiple) {
       fields[field.name] = Array.from(field.selectedOptions, (option) => option.value);
     } else {
@@ -786,7 +795,9 @@ function restoreParams(panel, memory, collectionFromUrl) {
     const saved = fields[field.name];
     if (saved === undefined) return;
     if (field.type === "checkbox") {
-      field.checked = Boolean(saved);
+      field.checked = Array.isArray(saved)
+        ? saved.map(String).includes(field.value)
+        : Boolean(saved);
     } else if (field.multiple) {
       const wanted = new Set(Array.isArray(saved) ? saved : []);
       Array.from(field.options).forEach((option) => {
@@ -958,24 +969,52 @@ function updateCollectionBanner(select, documentsCount = null) {
   }
 }
 
+function syncPrimaryCollection(select, value) {
+  if (!select || select.value === value) return;
+  select.value = value;
+  // The hidden select is the no-JS fallback and feeds the collection banner;
+  // dispatching "change" also keeps the sidebar memory in sync.
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+function toggleCollectionScopedFilters(isMulti) {
+  const scoped = document.querySelector("[data-coll-scoped-filters]");
+  const hint = document.querySelector("[data-multi-coll-filters-hint]");
+  if (scoped) {
+    scoped.hidden = isMulti;
+    scoped.querySelectorAll("select, input, button").forEach((field) => {
+      field.disabled = isMulti;
+    });
+  }
+  if (hint) hint.hidden = !isMulti;
+}
+
 function updateMultiCollectionBanner() {
   const banner = document.querySelector("[data-collection-banner]");
   if (!banner) return;
   const select = document.querySelector("[data-params] select[name='collection_name']");
   const checkedBoxes = Array.from(document.querySelectorAll("[data-coll-list] input[name='collection_names']:checked"));
   const multiModeGroup = document.querySelector("[data-multi-coll-mode-group]");
+  const isMulti = checkedBoxes.length > 1;
 
-  if (multiModeGroup) {
-    multiModeGroup.hidden = checkedBoxes.length <= 1;
-  }
+  if (multiModeGroup) multiModeGroup.hidden = !isMulti;
+  toggleCollectionScopedFilters(isMulti);
 
-  if (checkedBoxes.length > 1) {
+  const metaWrap = banner.querySelector("[data-banner-meta]");
+  const manageBtn = banner.querySelector("[data-banner-manage]");
+  if (metaWrap) metaWrap.hidden = isMulti;
+  if (manageBtn) manageBtn.hidden = isMulti;
+
+  if (isMulti) {
     banner.classList.remove("is-empty");
     const nameEl = banner.querySelector("[data-banner-name]");
     const names = checkedBoxes.map((cb) => cb.dataset.display || cb.value);
-    const count = checkedBoxes.length;
     if (nameEl) {
-      nameEl.textContent = t("multi_collections_banner", { count, names: names.join(", ") }, `Searched collections (${count}): ${names.join(", ")}`);
+      nameEl.textContent = t(
+        "multi_collections_banner",
+        { count: checkedBoxes.length, names: names.join(", ") },
+        `Searched collections (${checkedBoxes.length}): ${names.join(", ")}`
+      );
       nameEl.removeAttribute("title");
     }
     const idEl = banner.querySelector("[data-banner-id]");
@@ -984,39 +1023,35 @@ function updateMultiCollectionBanner() {
     if (descEl) {
       descEl.textContent = "";
       descEl.classList.add("is-muted");
+      descEl.removeAttribute("title");
     }
-    const metaWrap = banner.querySelector("[data-banner-meta]");
-    if (metaWrap) metaWrap.hidden = true;
-    const manageBtn = banner.querySelector("[data-banner-manage]");
-    if (manageBtn) manageBtn.hidden = true;
-
-    if (select && checkedBoxes[0]) {
-      if (select.value !== checkedBoxes[0].value) {
-        select.value = checkedBoxes[0].value;
-      }
-    }
+    syncPrimaryCollection(select, checkedBoxes[0].value);
     return;
   }
 
-  const metaWrap = banner.querySelector("[data-banner-meta]");
-  if (metaWrap) metaWrap.hidden = false;
-  const manageBtn = banner.querySelector("[data-banner-manage]");
-  if (manageBtn) manageBtn.hidden = false;
-
   if (checkedBoxes.length === 1) {
-    const cb = checkedBoxes[0];
-    if (select && select.value !== cb.value) {
-      select.value = cb.value;
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    }
+    syncPrimaryCollection(select, checkedBoxes[0].value);
     updateCollectionBanner(select);
-  } else if (checkedBoxes.length === 0) {
-    if (select) {
-      select.value = "";
-    }
-    banner.classList.add("is-empty");
-  } else {
-    updateCollectionBanner(select);
+    return;
+  }
+
+  syncPrimaryCollection(select, "");
+  banner.classList.add("is-empty");
+  const nameEl = banner.querySelector("[data-banner-name]");
+  const idEl = banner.querySelector("[data-banner-id]");
+  const descEl = banner.querySelector("[data-banner-desc]");
+  if (nameEl) {
+    nameEl.textContent = "";
+    nameEl.removeAttribute("title");
+  }
+  if (idEl) {
+    idEl.textContent = "";
+    idEl.hidden = true;
+  }
+  if (descEl) {
+    descEl.textContent = "";
+    descEl.classList.add("is-muted");
+    descEl.removeAttribute("title");
   }
 }
 
@@ -3222,8 +3257,11 @@ function renderChatMessage(feed, msg) {
               const pagesLabel = Array.isArray(g.pages) && g.pages.length > 1
                 ? `s. ${g.pages.join(", ")}`
                 : (g.page ? `s. ${g.page}` : "");
-              const basePreviewUrl = collName
-                ? `/collections/documents/preview?collection_name=${encodeURIComponent(collName)}&document_name=${encodeURIComponent(g.name)}`
+              const sourceColl = g.collection_name || collName;
+              const docName = g.original_document_name || g.display_name || g.name;
+              const collBadge = g.collection_display_name || g.collection_name || "";
+              const basePreviewUrl = sourceColl
+                ? `/collections/documents/preview?collection_name=${encodeURIComponent(sourceColl)}&document_name=${encodeURIComponent(docName)}`
                 : "";
               const previewUrl = basePreviewUrl
                 ? `${basePreviewUrl}${g.page ? `#page-${g.page}` : ""}`
@@ -3234,7 +3272,8 @@ function renderChatMessage(feed, msg) {
               <div class="chat-source-item${multi ? " chat-source-item--multi" : ""}" data-source-group="${g.n}" data-active-chunk="0" data-total-chunks="${frags.length}">
                 <div class="chat-source-item__head">
                   <span class="chat-source-item__badge">${g.n}</span>
-                  <strong class="chat-source-item__name">${escapeHtml(g.name)}</strong>
+                  ${collBadge ? `<span class="badge badge--brand badge--sm">${escapeHtml(collBadge)}</span>` : ""}
+                  <strong class="chat-source-item__name">${escapeHtml(docName)}</strong>
                   ${pagesLabel ? `<span class="chat-source-item__page">${escapeHtml(pagesLabel)}</span>` : ""}
                   ${multi ? `
                     <span class="chat-source-item__count">${escapeHtml(t("chat_chunks_count", { n: frags.length }, `${frags.length} fragmentów`))}</span>
@@ -3766,6 +3805,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initSliders();
   initParamsPanel();
   initParamsCollapse();
+  initMultiCollectionSelector();
   initCollectionBanner();
   initCollectionFilter();
   initCollectionIndexing();

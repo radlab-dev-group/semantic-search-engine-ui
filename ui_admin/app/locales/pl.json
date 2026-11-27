@@ -424,6 +424,10 @@
     "create_collection": "Utwórz nową kolekcję",
     "your_question": "Twoje pytanie",
     "banner_eyebrow": "Przeszukiwana kolekcja",
+    "multi_collections_banner": "Przeszukiwane kolekcje ({count}): {names}",
+    "collection_origin": "Kolekcja: {name}",
+    "citations_title": "Źródła",
+    "error_no_collection": "Wybierz co najmniej jedną kolekcję do przeszukania.",
     "banner_none": "Nie wybrano kolekcji — wskaż ją w panelu „Parametry wyszukiwania”, aby zadać pytanie.",
     "banner_change": "Zmień",
     "banner_change_title": "Wybierz inną kolekcję w panelu parametrów",
@@ -537,6 +541,15 @@
     "collection": "Kolekcja",
     "collection_name": "Nazwa kolekcji",
     "choose_collection": "Wybierz kolekcję...",
+    "collections_select_label": "Wybierz kolekcje do przeszukania",
+    "select_all_collections": "Zaznacz wszystkie",
+    "clear_all_collections": "Wyczyść zaznaczenie",
+    "multi_collection_mode_label": "Strategia przeszukiwania wielu kolekcji",
+    "mode_per_collection": "Pula z każdej kolekcji (Opcja a)",
+    "mode_per_collection_desc": "Każda kolekcja zwraca po N wyników (np. 5 kolekcji × 10 = do 50 wyników)",
+    "mode_global_limit": "Globalny limit najlepszych (Opcja b)",
+    "mode_global_limit_desc": "Łącznie N najlepiej dopasowanych wyników ze wszystkich wybranych kolekcji",
+    "filters_multi_hint": "Filtry dokumentów i kategorii dotyczą jednej kolekcji, dlatego są wyłączone przy wyszukiwaniu w kilku kolekcjach.",
     "results_count": "Liczba wyników",
     "hybrid_search": "Wyszukiwanie hybrydowe",
     "rerank": "Reranking wyników",
@@ -581,6 +594,8 @@
   },
   "hits": {
     "filter_label": "Pokaż fragmenty z",
+    "filter_coll_label": "Filtruj według kolekcji",
+    "all_collections": "Wszystkie kolekcje",
     "all": "Wszystkie",
     "passages": {
       "one": "{n} fragment",
@@ -629,6 +644,9 @@
     "view_ranking": "Ranking",
     "view_table": "Tabela",
     "document": "Dokument",
+    "collection": "Kolekcja",
+    "collection_id": "Identyfikator kolekcji",
+    "original_document": "Dokument",
     "share": "{percent}% udziału"
   },
   "table": {
@@ -636,6 +654,7 @@
   },
   "js": {
     "theme_title": "Motyw: {theme} (kliknij, aby zmienić)",
+    "multi_collections_banner": "Przeszukiwane kolekcje ({count}): {names}",
     "theme_auto": "automatyczny",
     "theme_light": "jasny",
     "theme_dark": "ciemny",

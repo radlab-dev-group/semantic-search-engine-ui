@@ -398,6 +398,10 @@
     "create_collection": "Create a new collection",
     "your_question": "Your question",
     "banner_eyebrow": "Searched collection",
+    "multi_collections_banner": "Searched collections ({count}): {names}",
+    "collection_origin": "Collection: {name}",
+    "citations_title": "Sources",
+    "error_no_collection": "Select at least one collection to search.",
     "banner_none": "No collection chosen — pick one in the “Search parameters” panel to ask a question.",
     "banner_change": "Change",
     "banner_change_title": "Pick another collection in the parameters panel",
@@ -505,6 +509,15 @@
     "collection": "Collection",
     "collection_name": "Collection name",
     "choose_collection": "Choose collection...",
+    "collections_select_label": "Select collections to search",
+    "select_all_collections": "Select all",
+    "clear_all_collections": "Clear selection",
+    "multi_collection_mode_label": "Multi-collection search strategy",
+    "mode_per_collection": "Per-collection pool (Option a)",
+    "mode_per_collection_desc": "Each collection returns up to N results (e.g. 5 collections × 10 = up to 50 results)",
+    "mode_global_limit": "Global top-K cutoff (Option b)",
+    "mode_global_limit_desc": "Overall top N best matching results across all selected collections",
+    "filters_multi_hint": "Document and category filters belong to one collection, so they are disabled when several collections are searched.",
     "results_count": "Number of results",
     "hybrid_search": "Hybrid search",
     "rerank": "Rerank results",
@@ -549,6 +562,8 @@
   },
   "hits": {
     "filter_label": "Show passages from",
+    "filter_coll_label": "Filter by collection",
+    "all_collections": "All collections",
     "all": "All",
     "passages": {
       "one": "{n} passage",
@@ -591,6 +606,9 @@
     "view_ranking": "Ranking",
     "view_table": "Table",
     "document": "Document",
+    "collection": "Collection",
+    "collection_id": "Collection ID",
+    "original_document": "Document",
     "share": "{percent}% share"
   },
   "table": {
@@ -598,6 +616,7 @@
   },
   "js": {
     "theme_title": "Theme: {theme} (click to change)",
+    "multi_collections_banner": "Searched collections ({count}): {names}",
     "theme_auto": "auto",
     "theme_light": "light",
     "theme_dark": "dark",
