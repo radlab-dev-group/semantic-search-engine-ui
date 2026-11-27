@@ -21,7 +21,13 @@ _md = MarkdownIt(
     "commonmark", {"html": False, "linkify": False, "typographer": False}
 ).enable("table")
 
-CITATION_RE = re.compile(r"\s?\[(?:(\[[^\]\n]+\][^\]\n]*)|([^\[\]\n]{1,240}))\]")
+# A citation is either a plain document name ([doc.pdf]), a list of names
+# ([a.pdf; b.pdf]), or a collection-annotated name ([[Kolekcja: HR] doc.pdf]).
+# The inner group also accepts several annotated names separated by ";" so a
+# sentence supported by two collections is still one footnote group.
+CITATION_RE = re.compile(
+    r"\s?\[((?:\[[^\[\]\n]{1,120}\][^\[\]\n]{0,240}|[^\[\]\n]{1,240}){1,8})\]"
+)
 PLACEHOLDER = "⁣FN{}⁣"
 PLACEHOLDER_RE = re.compile(r"⁣FN(\d+)(?::(\d+))?⁣")
 
@@ -39,6 +45,7 @@ class Fragment:
     result_id: int | None = None
     collection_name: str | None = None
     collection_display_name: str | None = None
+    original_document_name: str | None = None
 
 
 @dataclass
@@ -74,6 +81,11 @@ class SourceGroup:
             "n": self.n,
             "name": self.name,
             "display_name": display_name,
+            "original_document_name": (
+                self.best.original_document_name
+                if self.fragments
+                else None
+            ) or display_name,
             "collection_name": coll_name,
             "collection_display_name": coll_disp,
             "stem": stem(display_name),
@@ -95,6 +107,7 @@ class SourceGroup:
                     "citation_number": f.citation_number,
                     "collection_name": f.collection_name,
                     "collection_display_name": f.collection_display_name,
+                    "original_document_name": f.original_document_name,
                 }
                 for idx, f in enumerate(self.fragments)
             ],
@@ -197,6 +210,7 @@ def extract_state_results(state: Any) -> tuple[list[Fragment], int | None, bool]
                 result_id=rid,
                 collection_name=item.get("collection_name"),
                 collection_display_name=item.get("collection_display_name"),
+                original_document_name=item.get("original_document_name"),
             )
         )
     answer = rag.get("sse_answer") or {}
@@ -252,6 +266,26 @@ def build_answer(text: str, fragments: list[Fragment]) -> dict[str, Any]:
         matched = _match(part, names)
         if matched:
             return matched, None
+        # A collection-qualified citation such as
+        # "[[Kolekcja: HR] regulamin.pdf]" can be resolved by its collection
+        # alone when the model shortened or paraphrased the file name.
+        coll_marker = re.match(
+            r"^\[?\s*\[?\s*(?:kolekcja|collection)\s*[:\-]?\s*([^\]]+)\]",
+            part,
+            flags=re.I,
+        )
+        if coll_marker:
+            wanted = coll_marker.group(1).strip().lower()
+            for name in names:
+                fragment = by_doc[name][0] if by_doc[name] else None
+                coll_name = str(fragment.collection_name or "").lower() if fragment else ""
+                coll_disp = (
+                    str(fragment.collection_display_name or "").lower()
+                    if fragment
+                    else ""
+                )
+                if wanted in (coll_name, coll_disp):
+                    return name, None
         stripped = part.strip()
         if stripped.isdigit():
             num = int(stripped)
@@ -266,7 +300,7 @@ def build_answer(text: str, fragments: list[Fragment]) -> dict[str, Any]:
         return None
 
     def replace(m: re.Match[str]) -> str:
-        raw_content = m.group(1) or m.group(2) or ""
+        raw_content = m.group(1) or ""
         parts = [p for p in re.split(r";|\]\s*\[", raw_content) if p.strip()]
         found = [resolve_part(p) for p in parts]
         valid = [r for r in found if r is not None]

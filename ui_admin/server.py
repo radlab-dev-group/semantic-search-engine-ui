@@ -157,6 +157,20 @@ def render_page(
     context.setdefault("js_i18n", {"lang": t.lang, "texts": t.section("js")})
     context.setdefault("username", get_username(request))
     context.setdefault("is_logged_in", get_token(request) is not None)
+    # Only the search console can ask several collections at once; the shared
+    # sidebar is also included by the chat console, which stays single-collection.
+    if name == "search.html":
+        context.setdefault("allow_multi_collection", True)
+        context.setdefault("multi_collection_mode", "global_limit")
+        selected = context.get("selected_collections")
+        if selected is None:
+            primary = context.get("selected_collection") or ""
+            selected = [primary] if primary else []
+            context["selected_collections"] = selected
+        context.setdefault(
+            "selected_collection_labels",
+            collection_labels(context.get("collections", []), selected),
+        )
     return templates.TemplateResponse(
         request, name, context, status_code=status_code
     )
@@ -910,6 +924,32 @@ def parse_min_similarity(raw) -> float:
     return round(min(1.0, max(0.0, value)), 2)
 
 
+#: Filter names bound to the documents/categories of one collection.  They
+#: must not be sent to a multi-collection search: the same names rarely exist
+#: in the other collections and would suppress their results.
+MULTI_COLLECTION_SCOPED_FILTERS = (
+    "categories",
+    "documents",
+    "documents_names",
+    "relative_paths",
+    "relative_path_contains",
+    "metadata_filters",
+    "metadata_filter_groups",
+    "templates",
+    "only_template_documents",
+)
+MULTI_COLLECTION_MODES = ("per_collection", "global_limit")
+
+
+def collection_labels(rows, names) -> list[str]:
+    """Display names of the selected collections, falling back to their ids."""
+    by_name = {}
+    for row in rows or []:
+        if isinstance(row, dict) and row.get("name"):
+            by_name[str(row["name"])] = str(row.get("display_name") or row["name"])
+    return [by_name.get(str(name), str(name)) for name in names or []]
+
+
 def parse_search_form(form: FormData) -> dict:
     """Build (search_options, answer_options, run_models_options) from the HTML
     form."""
@@ -1014,7 +1054,10 @@ def _frame(data, sort_by: str, index_label: str = "id") -> list:
         df = df.reset_index()
     if sort_by in df.columns:
         df = df.sort_values(sort_by, ascending=False)
-    return df.to_dict(orient="records")
+    # A column present in only some rows becomes NaN in pandas.  In a template
+    # ``nan`` is truthy and would be rendered as a literal "nan" badge, so
+    # missing provenance fields are returned as None instead.
+    return df.astype(object).where(pd.notnull(df), None).to_dict(orient="records")
 
 
 def prepare_stats_dataframe(stats) -> list:
@@ -2095,27 +2138,37 @@ def search_page(request: Request):
     remembered_colls = params.values.get("collection_names") or []
     if query_coll:
         selected_collections = [query_coll]
-        collection_name = query_coll
-    elif remembered_colls:
-        selected_collections = [c for c in remembered_colls if c]
-        collection_name = selected_collections[0] if selected_collections else params.value("collection_name", "")
     else:
-        collection_name = params.value("collection_name", "")
-        selected_collections = [collection_name] if collection_name else []
+        selected_collections = [
+            str(c).strip() for c in remembered_colls if str(c).strip()
+        ]
+        if not selected_collections:
+            legacy = params.value("collection_name", "")
+            selected_collections = [legacy] if legacy else []
+    # A repeated checkbox or a stale session must never search a collection
+    # twice; the first selection is also the collection of the query banner.
+    selected_collections = list(dict.fromkeys(selected_collections))
+    collection_name = selected_collections[0] if selected_collections else ""
 
     multi_collection_mode = params.value("multi_collection_mode", "global_limit")
+    if multi_collection_mode not in MULTI_COLLECTION_MODES:
+        multi_collection_mode = "global_limit"
 
     token = get_token(request)
     data = fetch_page_context(token, collection_name)
     if "error" in data:
         return render_api_error(request, data["error"])
     t = translator(request)
+    selected_collection_labels = collection_labels(
+        data.get("collections", []), selected_collections
+    )
     delete_status = request.query_params.get("history_delete")
     return render_page(
         request,
         "search.html",
         selected_collection=collection_name,
         selected_collections=selected_collections,
+        selected_collection_labels=selected_collection_labels,
         multi_collection_mode=multi_collection_mode,
         prompt=params.value("prompt", ""),
         search_params=params.for_collection(collection_name),
@@ -2197,8 +2250,21 @@ def get_search_params(request: Request) -> SearchParams:
     return SearchParams(get_state(request).get(LAST_SEARCH_PARAMS))
 
 
-def remember_search_params(request: Request, form: FormData) -> SearchParams:
+def remember_search_params(
+    request: Request, form: FormData, overrides: dict | None = None
+) -> SearchParams:
+    """Remember the sidebar of the last search, with server-side corrections.
+
+    ``overrides`` holds the normalized collection selection / mode: a legacy
+    POST with only ``collection_name`` must still restore one checked box on
+    the next visit to ``/search``.
+    """
     params = SearchParams.from_form(form)
+    for key, value in (overrides or {}).items():
+        if isinstance(value, (list, tuple)):
+            params.values[key] = [str(item) for item in value]
+        elif value is not None:
+            params.values[key] = [str(value)]
     set_state(request, **{LAST_SEARCH_PARAMS: params.values})
     return params
 
@@ -2212,15 +2278,21 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
     token = get_token(request)
     t = translator(request)
     raw_coll_names = form.getlist("collection_names")
-    collection_names = [c for c in raw_coll_names if isinstance(c, str) and c.strip()]
-    collection_name = form.get("collection_name", "")
+    collection_names = [
+        str(c).strip() for c in raw_coll_names if str(c).strip()
+    ]
+    collection_name = str(form.get("collection_name", "") or "").strip()
     if not collection_names and collection_name:
         collection_names = [collection_name]
-    elif collection_names and not collection_name:
-        collection_name = collection_names[0]
+    collection_names = list(dict.fromkeys(collection_names))
+    # The checkboxes are authoritative; the hidden native <select> exists only
+    # for clients without JavaScript and for the legacy single-collection API.
+    collection_name = collection_names[0] if collection_names else ""
 
-    multi_collection_mode = form.get("multi_collection_mode", "global_limit")
-    if multi_collection_mode not in ("per_collection", "global_limit"):
+    multi_collection_mode = str(
+        form.get("multi_collection_mode", "global_limit") or "global_limit"
+    )
+    if multi_collection_mode not in MULTI_COLLECTION_MODES:
         multi_collection_mode = "global_limit"
 
     question = form.get("question", "")
@@ -2228,11 +2300,29 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
 
     options = parse_search_form(form)
     search_options = options["search_options"]
-    search_options["multi_collection_mode"] = multi_collection_mode
     answer_options = options["answer_options"]
     run_models_options = options["run_models_options"]
+    is_multi = len(collection_names) > 1
+    if is_multi:
+        search_options["multi_collection_mode"] = multi_collection_mode
+        # Filters of the primary collection must not filter the other ones.
+        search_payload_options = {
+            key: value
+            for key, value in search_options.items()
+            if key not in MULTI_COLLECTION_SCOPED_FILTERS
+        }
+    else:
+        search_payload_options = dict(search_options)
     # The sidebar keeps the chosen options instead of the defaults
-    search_params = remember_search_params(request, form)
+    search_params = remember_search_params(
+        request,
+        form,
+        overrides={
+            "collection_names": collection_names,
+            "collection_name": collection_name,
+            "multi_collection_mode": multi_collection_mode,
+        },
+    )
 
     def page(**kwargs):
         data = fetch_page_context(token, collection_name)
@@ -2243,6 +2333,9 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
             "search.html",
             selected_collection=collection_name,
             selected_collections=collection_names,
+            selected_collection_labels=collection_labels(
+                data.get("collections", []), collection_names
+            ),
             multi_collection_mode=multi_collection_mode,
             question=question,
             prompt=prompt,
@@ -2252,14 +2345,19 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
             **{**data, **kwargs},
         )
 
+    if not collection_names:
+        return page(error=t("search.error_no_collection"))
+
     if not question or not len(question.strip()):
         return page(error=t("search.error_empty_question"))
 
     results = sse_api_engine.search_answer_with_options(
         token=token,
-        collection_name=collection_names if len(collection_names) > 1 else collection_name,
+        collection_name=(
+            collection_names if len(collection_names) > 1 else collection_name
+        ),
         question=question,
-        options=search_options,
+        options=search_payload_options,
         multi_collection_mode=multi_collection_mode,
     )
     if results.get("status") is False:

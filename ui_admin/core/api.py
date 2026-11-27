@@ -418,24 +418,37 @@ class SemanticSearchEngineAPI(BaseApiInterface):
     ):
         options = dict(options)
         options["convert_to_display"] = True
-        options["multi_collection_mode"] = multi_collection_mode
+        options.pop("multi_collection_mode", None)
+
         if isinstance(collection_name, (list, tuple)):
-            coll_list = list(collection_name)
+            coll_list = [
+                str(name).strip() for name in collection_name if str(name).strip()
+            ]
+            coll_list = list(dict.fromkeys(coll_list))
             primary_name = coll_list[0] if coll_list else ""
-            data = {
-                "collection_name": primary_name,
-                "collection_names": json.dumps(coll_list),
-                "query_str": question,
-                "options": json.dumps(options),
-                "ignore_question_lang_detect": True,
-            }
         else:
-            data = {
-                "collection_name": collection_name,
-                "query_str": question,
-                "options": json.dumps(options),
-                "ignore_question_lang_detect": True,
-            }
+            coll_list = []
+            primary_name = str(collection_name or "")
+
+        data = {
+            "collection_name": primary_name,
+            "query_str": question,
+            "ignore_question_lang_detect": True,
+        }
+        mode = (
+            multi_collection_mode
+            if multi_collection_mode in ("per_collection", "global_limit")
+            else "global_limit"
+        )
+        # The engine reads the mode from options (and accepts the top-level
+        # field for older deployments); the list is JSON-encoded because the
+        # request is form-encoded.  Sending the mode also for one collection
+        # keeps the payload of the UI client stable.
+        options["multi_collection_mode"] = mode
+        if len(coll_list) > 1:
+            data["collection_names"] = json.dumps(coll_list)
+            data["multi_collection_mode"] = mode
+        data["options"] = json.dumps(options)
         response = self.general_call_post(
             token=token,
             api_call_url=self._api_host,
