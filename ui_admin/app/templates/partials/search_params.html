@@ -18,8 +18,8 @@
   "Restore defaults" clears both the server copy and the browser copy.
 #}
 {%- set sp = search_params if search_params is defined and search_params else none -%}
-{#- The multi-collection picker belongs to the search console only; the chat
-    console still searches exactly one collection. -#}
+{#- The multi-collection picker is used by the search and chat consoles; other
+    pages keep the traditional single-collection select. -#}
 {%- set multi_allowed = allow_multi_collection is defined and allow_multi_collection -%}
 {%- set is_multi = selected_collections is defined and selected_collections and (selected_collections | length > 1) -%}
 {%- set fallback_coll = (selected_collection if selected_collection is defined else '') -%}
@@ -79,7 +79,8 @@
     <p class="card__eyebrow">{{ t('params.eyebrow') }}</p>
     <div class="params-head__actions">
       {#- Always shown: options changed without a search live in the browser only -#}
-      <a class="params-reset" href="/search/params/reset{% if selected_collection %}?collection_name={{ selected_collection | urlencode }}{% endif %}"
+      {%- set params_reset_next = (request.url.path if request is defined and request else '/search') -%}
+      <a class="params-reset" href="/search/params/reset?next={{ params_reset_next | urlencode }}{% if selected_collection %}&amp;collection_name={{ selected_collection | urlencode }}{% endif %}"
          title="{{ t('params.reset_title') }}"
          data-confirm="{{ t('params.reset_confirm') }}"
          data-confirm-title="{{ t('params.reset_confirm_title') }}"

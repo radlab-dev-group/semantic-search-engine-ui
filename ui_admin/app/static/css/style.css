@@ -8663,21 +8663,36 @@ input.is-invalid:focus {
 }
 
 .coll-picker-bar {
-  display: flex;
-  align-items: center;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: stretch;
   gap: var(--space-2);
   padding: 0.4rem;
   border-bottom: 1px solid var(--border);
 }
 
 .coll-picker-bar input[type="search"] {
-  flex: 1;
+  width: 100%;
   min-width: 0;
   padding: 0.4rem 0.65rem;
   border: 1px solid transparent;
   border-radius: var(--radius-xs);
   background: var(--bg-inset);
   font-size: 0.84rem;
+}
+
+.coll-select-actions {
+  display: flex;
+  gap: 0.35rem;
+}
+
+.coll-select-actions .btn {
+  flex: 1 1 0;
+  justify-content: center;
+  min-height: 1.85rem;
+  padding: 0.2rem 0.35rem;
+  font-size: 0.74rem;
+  white-space: nowrap;
 }
 
 .coll-picker-item {

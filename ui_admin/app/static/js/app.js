@@ -775,10 +775,17 @@ function snapshotParams(panel) {
   return { fields, open };
 }
 
-function restoreParams(panel, memory, collectionFromUrl) {
-  if (!memory) return;
-  const fields = memory.fields || {};
-  const open = memory.open || {};
+function restoreParams(panel, memory, collectionFromUrl, explicit = {}) {
+  const explicitCollections = Array.isArray(explicit.collections)
+    ? explicit.collections.map(String).map((name) => name.trim()).filter(Boolean)
+    : [];
+  const explicitMode = ["per_collection", "global_limit"].includes(explicit.mode)
+    ? explicit.mode
+    : "";
+  const hasExplicit = explicitCollections.length > 0 || Boolean(explicitMode);
+  if (!memory && !hasExplicit) return;
+  const fields = (memory && memory.fields) || {};
+  const open = (memory && memory.open) || {};
 
   paramsGroups(panel).forEach((group) => {
     const saved = open[groupKey(group)];
@@ -789,10 +796,16 @@ function restoreParams(panel, memory, collectionFromUrl) {
     Array.from(select.options).some((option) => option.value === String(value));
 
   // A collection named in the address (e.g. "Search" on a collection card)
-  // wins over the remembered one
+  // wins over the remembered one; the same goes for an explicit multi-collection
+  // selection in the address.
   const collection = panel.querySelector("select[name='collection_name']");
   let switched = false;
-  if (
+  if (collection && explicitCollections.length) {
+    const primary = explicitCollections[0];
+    if (collection.value !== primary && hasOption(collection, primary)) {
+      collection.value = primary;
+    }
+  } else if (
     collection
     && !collectionFromUrl
     && typeof fields.collection_name === "string"
@@ -806,6 +819,14 @@ function restoreParams(panel, memory, collectionFromUrl) {
 
   const applyField = (field) => {
     const saved = fields[field.name];
+    if (field.type === "checkbox" && field.name === "collection_names" && explicitCollections.length) {
+      field.checked = explicitCollections.includes(field.value);
+      return;
+    }
+    if (field.type === "radio" && field.name === "multi_collection_mode" && explicitMode) {
+      field.checked = explicitMode === field.value;
+      return;
+    }
     if (saved === undefined) return;
     if (field.type === "radio") {
       field.checked = String(saved) === String(field.value);
@@ -857,7 +878,17 @@ function initParamsMemory() {
     url.searchParams.delete("params_reset");
     window.history.replaceState(window.history.state, "", url);
   } else {
-    restoreParams(panel, readParamsMemory(), url.searchParams.has("collection_name"));
+    const explicitCollections = url.searchParams
+      .getAll("collection_names")
+      .map((value) => String(value).trim())
+      .filter(Boolean);
+    const explicitMode = url.searchParams.get("multi_collection_mode") || "";
+    restoreParams(
+      panel,
+      readParamsMemory(),
+      url.searchParams.has("collection_name") || explicitCollections.length > 0,
+      { collections: explicitCollections, mode: explicitMode },
+    );
   }
 
   panel.addEventListener("input", save);
@@ -3100,12 +3131,12 @@ function initChatHistory(root = document) {
               resetChatToNew();
             }
             if (remaining === 0) {
-              const collSelect = document.querySelector("select[name='collection_name']");
-              const collName = collSelect ? collSelect.value : "";
-              const collLabel = collSelect && collSelect.selectedOptions[0]
-                ? (collSelect.selectedOptions[0].dataset.displayName || collName)
+              const select = document.querySelector("select[name='collection_name']");
+              const names = selectedCollectionNames();
+              const collLabel = select && select.selectedOptions[0]
+                ? (select.selectedOptions[0].dataset.displayName || select.value)
                 : "";
-              if (collName) refreshChatHistory(collName, collLabel);
+              if (names.length) refreshChatHistory(names, collLabel);
             }
           }
         } catch (err) {
@@ -3133,11 +3164,27 @@ function initChatHistory(root = document) {
   });
 }
 
-async function refreshChatHistory(collectionName, collectionLabel = "") {
+function selectedCollectionNames() {
+  const checkedBoxes = Array.from(
+    document.querySelectorAll("[data-coll-list] input[name='collection_names']:checked")
+  );
+  if (checkedBoxes.length) return checkedBoxes.map((cb) => cb.value);
+  const select = document.querySelector("select[name='collection_name']");
+  const value = (select?.value || "").trim();
+  return value ? [value] : [];
+}
+
+async function refreshChatHistory(collectionNames, collectionLabel = "") {
   const panel = document.querySelector("[data-chat-history]");
   if (!panel) return;
+  const names = Array.isArray(collectionNames)
+    ? collectionNames.filter(Boolean)
+    : String(collectionNames || "").trim() ? [String(collectionNames).trim()] : [];
   const activeChatId = document.getElementById("active_chat_id")?.value || "";
-  const query = new URLSearchParams({ collection_name: collectionName, collection_label: collectionLabel });
+  const query = new URLSearchParams();
+  names.forEach((name) => query.append("collection_names", name));
+  if (names.length === 1) query.set("collection_name", names[0]);
+  if (collectionLabel) query.set("collection_label", collectionLabel);
   if (activeChatId) query.set("active_chat_id", activeChatId);
   try {
     const response = await fetch(`/chat/history?${query}`, {
@@ -3810,8 +3857,9 @@ function initChat() {
 
           // Refresh history panel
           const collSelect = document.querySelector("select[name='collection_name']");
-          if (collSelect) {
-            refreshChatHistory(collSelect.value, (collSelect.selectedOptions[0]?.textContent || "").trim());
+          const names = selectedCollectionNames();
+          if (collSelect && names.length) {
+            refreshChatHistory(names, (collSelect.selectedOptions[0]?.textContent || collSelect.value).trim());
           }
         } else {
           renderChatMessage(feed, {
@@ -3906,7 +3954,7 @@ document.addEventListener("change", async (event) => {
     resetChatToNew();
   }
   refreshHistory(select.value, (select.selectedOptions[0]?.textContent || "").trim());
-  refreshChatHistory(select.value, (select.selectedOptions[0]?.textContent || "").trim());
+  refreshChatHistory(selectedCollectionNames(), (select.selectedOptions[0]?.textContent || "").trim());
   updateCollectionBanner(select);
   const targets = {
     categories: scope.querySelector("select[name='categories']"),
