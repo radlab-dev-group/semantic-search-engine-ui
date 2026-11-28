@@ -70,7 +70,11 @@ os.environ["UI_CONFIG_PATH"] = str(config_file)
 
 from fastapi.testclient import TestClient  # noqa: E402
 import server  # noqa: E402
-from core.answers import Fragment, build_answer  # noqa: E402
+from core.answers import (  # noqa: E402
+    Fragment,
+    build_answer,
+    build_cited_answer,
+)
 
 FAILURES = []
 
@@ -87,6 +91,7 @@ MULTI_COLLECTION_KEYS = (
     "search.multi_collections_banner",
     "search.collection_origin",
     "search.citations_title",
+    "search.back_to_answer",
     "search.error_no_collection",
     "hits.all_collections",
     "hits.filter_coll_label",
@@ -397,6 +402,42 @@ def check_multi_collection(client) -> None:
         and "doc-c.pdf" in answer_html
         and not UNTRANSLATED_KEY.findall(answer_html),
         str(UNTRANSLATED_KEY.findall(answer_html)),
+    )
+    answer_body = re.search(
+        r'<div class="markdown" id="answer-body">(.*?)</div>',
+        answer_html,
+        re.S,
+    )
+    answer_body = answer_body.group(1) if answer_body else ""
+    check(
+        "GenAI answer has clickable [1] footnotes linked to the source list",
+        'class="fn-badge answer-fn-badge" href="#citation-1"' in answer_html
+        and 'class="fn-badge answer-fn-badge" href="#citation-2"' in answer_html
+        and 'id="citation-1" data-source-group="1"' in answer_html
+        and 'id="citation-2" data-source-group="2"' in answer_html
+        and "[[Kolekcja:" not in answer_body
+        and "Starszy format" in answer_body,
+        str(re.findall(r'answer-fn-badge[^>]*href="([^"]+)"', answer_html)),
+    )
+    direct = build_cited_answer(
+        "Informacja [1] oraz [[Kolekcja: HR] regulamin.pdf].",
+        [
+            {
+                "n": 1,
+                "document_name": "[HR] regulamin.pdf",
+                "original_document_name": "regulamin.pdf",
+                "collection_name": "hr",
+                "collection_display_name": "HR",
+                "page_number": 2,
+            }
+        ],
+    )
+    check(
+        "citation builder maps numeric and collection-qualified refs to [1]",
+        direct["html"].count('href="#citation-1"') == 2
+        and "Kolekcja: HR" not in direct["html"]
+        and direct["sources"][0]["n"] == 1,
+        direct["html"],
     )
 
     # --- Citation parser: one bracketed group with two collections --------- #

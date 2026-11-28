@@ -233,8 +233,9 @@ def _multi_collection_answer(collections, mode):
     ]
     return {
         "answer": (
-            "To jest odpowiedź oparta na dwóch kolekcjach "
-            f"{source_parts[0]}. Tryb: {mode}."
+            "To jest odpowiedź oparta na dwóch kolekcjach [1][2]. "
+            f"Starszy format {source_parts[0]} również prowadzi do [1]. "
+            f"Tryb: {mode}."
         ),
         "generation_time": 1.25,
         "citations": citations,

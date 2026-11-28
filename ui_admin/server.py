@@ -42,6 +42,7 @@ from starlette.responses import (
 from core import constants, i18n
 from core.answers import (
     build_answer,
+    build_cited_answer,
     extract_results,
     extract_state_results,
     render_plain,
@@ -2484,8 +2485,14 @@ def search_generate(request: Request, form: FormData = Depends(parsed_form)):
 
     qa_gen_results = result.get("body") or {}
     set_state(request, **{LAST_QUERY_RESPONSE_ID: qa_gen_results.get("response_id")})
+    built_answer = build_cited_answer(
+        qa_gen_results.get("answer") or "",
+        qa_gen_results.get("citations") or [],
+    )
     return fragment(
         qa_gen_results=qa_gen_results,
+        answer_body_html=built_answer["html"],
+        answer_sources=built_answer["sources"],
         qa_gen_results_time=format_generation_time(
             qa_gen_results.get("generation_time")
         ),
