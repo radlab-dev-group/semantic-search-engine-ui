@@ -738,7 +738,20 @@ function groupKey(group) {
 function snapshotParams(panel) {
   const fields = {};
   const allFields = paramsFields(panel);
+  const seenGroups = new Set();
   allFields.forEach((field) => {
+    if (field.type === "radio") {
+      if (seenGroups.has(field.name)) return;
+      seenGroups.add(field.name);
+      const group = allFields.filter(
+        (other) => other.type === "radio" && other.name === field.name
+      );
+      const checked = group.find((other) => other.checked);
+      // Radio groups are remembered as the checked value, not as the value
+      // of every input (which made the last option always win).
+      if (checked) fields[field.name] = checked.value;
+      return;
+    }
     if (field.type === "checkbox") {
       // A group of checkboxes (the collection picker) remembers the list of
       // checked values, not the state of its last checkbox.
@@ -794,6 +807,10 @@ function restoreParams(panel, memory, collectionFromUrl) {
   const applyField = (field) => {
     const saved = fields[field.name];
     if (saved === undefined) return;
+    if (field.type === "radio") {
+      field.checked = String(saved) === String(field.value);
+      return;
+    }
     if (field.type === "checkbox") {
       field.checked = Array.isArray(saved)
         ? saved.map(String).includes(field.value)
@@ -2952,6 +2969,33 @@ function initGenerativeAnswer() {
     });
 }
 
+/* The answer card can arrive after /search/generate, so use event delegation
+   instead of binding the footnote badges directly.  Anchors still work when
+   JavaScript is unavailable; the handler only adds smooth scrolling and a
+   short highlight of the target source. */
+function initAnswerFootnotes() {
+  document.addEventListener("click", (event) => {
+    const badge = event.target.closest?.("#generative-answer .answer-fn-badge");
+    if (!badge) return;
+    const card = badge.closest("#generative-answer");
+    const number = badge.dataset.fn;
+    const source = card?.querySelector(
+      `.citation-item[data-source-group="${number}"]`
+    );
+    if (!source) return;
+    event.preventDefault();
+    source.scrollIntoView({ behavior: "smooth", block: "center" });
+    source.classList.add("is-highlighted");
+    window.setTimeout(
+      () => source.classList.remove("is-highlighted"),
+      2000
+    );
+    if (window.history?.replaceState) {
+      window.history.replaceState(null, "", `#citation-${number}`);
+    }
+  });
+}
+
 /* ------------------------------------------------------ search history */
 // Client-side filter of the history panel (the list is short, max. 50).
 function initHistory(root = document) {
@@ -3824,6 +3868,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initHitsToggles();
   initHighlights();
   initCopyButtons();
+  initAnswerFootnotes();
   initGenerativeAnswer();
   initHistory();
   initChat();

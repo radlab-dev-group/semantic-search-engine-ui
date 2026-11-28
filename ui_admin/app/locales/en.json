@@ -401,6 +401,7 @@
     "multi_collections_banner": "Searched collections ({count}): {names}",
     "collection_origin": "Collection: {name}",
     "citations_title": "Sources",
+    "back_to_answer": "Back to the answer",
     "error_no_collection": "Select at least one collection to search.",
     "banner_none": "No collection chosen — pick one in the “Search parameters” panel to ask a question.",
     "banner_change": "Change",

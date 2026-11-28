@@ -427,6 +427,7 @@
     "multi_collections_banner": "Przeszukiwane kolekcje ({count}): {names}",
     "collection_origin": "Kolekcja: {name}",
     "citations_title": "Źródła",
+    "back_to_answer": "Wróć do odpowiedzi",
     "error_no_collection": "Wybierz co najmniej jedną kolekcję do przeszukania.",
     "banner_none": "Nie wybrano kolekcji — wskaż ją w panelu „Parametry wyszukiwania”, aby zadać pytanie.",
     "banner_change": "Zmień",

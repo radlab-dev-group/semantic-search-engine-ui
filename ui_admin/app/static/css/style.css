@@ -8751,6 +8751,21 @@ input.is-invalid:focus {
   align-items: baseline;
   gap: var(--space-2);
   font-size: 0.9rem;
+  scroll-margin-top: 6rem;
+}
+
+.citation-item.is-highlighted {
+  border-radius: var(--radius-xs);
+  box-shadow: 0 0 0 2px rgb(124 108 255 / 22%);
+  background: rgb(124 108 255 / 8%);
+}
+
+.citation-item__ref {
+  text-decoration: none;
+}
+
+.answer-fn-badge {
+  text-decoration: none;
 }
 
 /* --------------------------------------------------------------------------
