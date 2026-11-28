@@ -31,6 +31,18 @@ import json
 import requests
 
 
+def clean_name_list(names, fallback: str | None = None) -> list[str]:
+    """Unique, non-empty collection names, keeping the caller's order."""
+    if names is None:
+        names = [fallback] if fallback else []
+    elif isinstance(names, str):
+        names = [names]
+    cleaned = [str(name).strip() for name in names if str(name or "").strip()]
+    if not cleaned and fallback:
+        cleaned = [str(fallback).strip()]
+    return list(dict.fromkeys(cleaned))
+
+
 class ApiConfiguration:
     API_EP_FIELD = "ep"
     API_HOST_FIELD = "host"
@@ -653,12 +665,19 @@ class SemanticSearchEngineAPI(BaseApiInterface):
         self,
         token: str,
         collection_name: str,
+        collection_names: list[str] | None = None,
+        multi_collection_mode: str | None = None,
         options: dict | None = None,
         search_options: dict | None = None,
         lang: str | None = None,
     ):
         """Start a new chat session."""
-        payload: dict = {"collection_name": collection_name}
+        names = clean_name_list(collection_names, collection_name)
+        payload: dict = {"collection_name": names[0] if names else collection_name}
+        if len(names) > 1:
+            payload["collection_names"] = names
+            if multi_collection_mode in ("per_collection", "global_limit"):
+                payload["multi_collection_mode"] = multi_collection_mode
         if options is not None:
             payload["options"] = options
         if search_options is not None:
@@ -683,21 +702,29 @@ class SemanticSearchEngineAPI(BaseApiInterface):
         search_options: dict | None = None,
         system_prompt: str | None = None,
         collection_name: str | None = None,
+        collection_names: list[str] | None = None,
+        multi_collection_mode: str | None = None,
         lang: str | None = None,
     ):
         """Send a user message in a chat and get assistant response."""
+        names = clean_name_list(collection_names, collection_name or "")
+        primary = names[0] if names else collection_name
         payload: dict = {
             "chat_id": int(chat_id),
             "user_message": user_message,
         }
+        if len(names) > 1:
+            payload["collection_names"] = names
+            if multi_collection_mode in ("per_collection", "global_limit"):
+                payload["multi_collection_mode"] = multi_collection_mode
         if options is not None:
             payload["options"] = options
         if search_options is not None:
             payload["search_options"] = search_options
         if system_prompt is not None:
             payload["system_prompt"] = system_prompt
-        if collection_name is not None:
-            payload["collection_name"] = collection_name
+        if primary:
+            payload["collection_name"] = primary
         if lang:
             payload["lang"] = lang
         response = self.general_call_post(

@@ -1042,6 +1042,15 @@ class MockHandler(BaseHTTPRequestHandler):
                     {
                         "chat_id": chat_id,
                         "collection_name": chat.get("collection_name"),
+                        "collection_names": chat.get("collection_names") or [
+                            name
+                            for name in [chat.get("collection_name")]
+                            if name
+                        ],
+                        "multi_collection_mode": (chat.get("search_options") or {})
+                        .get("multi_collection_mode")
+                        if isinstance(chat.get("search_options"), dict)
+                        else None,
                         "title": chat.get("title"),
                         "created_on": chat.get("created_on"),
                         "is_read_only": False,
@@ -1280,9 +1289,15 @@ class MockHandler(BaseHTTPRequestHandler):
         if ep == "new_chat":
             chat_id = max(MOCK_CHATS.keys(), default=0) + 1
             col = body.get("collection_name", "user_col")
+            names = body.get("collection_names") or [col]
+            if not isinstance(names, list):
+                names = [str(names)]
+            names = list(dict.fromkeys(str(name) for name in names if str(name)))
+            col = names[0] if names else col
             MOCK_CHATS[chat_id] = {
                 "id": chat_id,
                 "collection_name": col,
+                "collection_names": names,
                 "title": "",
                 "created_on": "2026-11-08T19:00:00Z",
                 "options": body.get("options", {}),
@@ -1294,9 +1309,15 @@ class MockHandler(BaseHTTPRequestHandler):
             chat_id = int(body.get("chat_id", 1))
             if chat_id not in MOCK_CHATS:
                 col = body.get("collection_name", "user_col")
+                names = body.get("collection_names") or [col]
+                if not isinstance(names, list):
+                    names = [str(names)]
+                names = list(dict.fromkeys(str(name) for name in names if str(name)))
+                col = names[0] if names else col
                 MOCK_CHATS[chat_id] = {
                     "id": chat_id,
                     "collection_name": col,
+                    "collection_names": names,
                     "title": "",
                     "created_on": "2026-11-08T19:00:00Z",
                     "options": body.get("options", {}),
@@ -1304,6 +1325,16 @@ class MockHandler(BaseHTTPRequestHandler):
                     "messages": [],
                 }
             chat = MOCK_CHATS[chat_id]
+            names = body.get("collection_names") or chat.get("collection_names")
+            if not names:
+                names = [body.get("collection_name") or chat.get("collection_name")]
+            if not isinstance(names, list):
+                names = [str(names)]
+            names = list(dict.fromkeys(str(name) for name in names if str(name)))
+            chat["collection_names"] = names
+            chat["collection_name"] = names[0] if names else chat.get("collection_name")
+            if isinstance(chat.get("search_options"), dict):
+                chat["search_options"] = dict(chat["search_options"], collection_names=names)
             question = body.get("user_message", "")
             if not chat["title"]:
                 chat["title"] = question[:80]
@@ -1315,36 +1346,73 @@ class MockHandler(BaseHTTPRequestHandler):
             }
             chat["messages"].append(user_msg)
 
-            answer_text = (
-                f"Odpowiedź na pytanie: {question} na podstawie [doc-a.pdf]."
-            )
             answer_id = 200 + len(chat["messages"])
-            msg_state = {
-                "rag_message_state": {
-                    "sse_answer": {
-                        "id": answer_id,
-                        "generation_time": "00:00:01.25",
-                    },
-                    "sse_response": {
-                        "detailed_results_json": {
-                            "1": {
-                                "document_name": "doc-a.pdf",
-                                "page_number": 2,
-                                "text_number": 4,
-                                "text_str": "Fragment dokumentu ofertowego",
-                                "score": 0.95,
-                            },
-                            "2": {
-                                "document_name": "doc-a.pdf",
-                                "page_number": 5,
-                                "text_number": 11,
-                                "text_str": "Drugi fragment dokumentu ofertowego o akceptacji",
-                                "score": 0.82,
-                            },
-                        }
-                    },
+            if len(names) > 1:
+                answer_text = f"Odpowiedź na pytanie: {question} na podstawie [1][2]."
+                msg_state = {
+                    "rag_message_state": {
+                        "sse_answer": {
+                            "id": answer_id,
+                            "generation_time": "00:00:01.25",
+                        },
+                        "sse_response": {
+                            "detailed_results_json": {
+                                "1": {
+                                    "n": 1,
+                                    "document_name": "[Moje dokumenty] doc-a.pdf",
+                                    "original_document_name": "doc-a.pdf",
+                                    "collection_name": "user_col",
+                                    "collection_display_name": "Moje dokumenty",
+                                    "page_number": 2,
+                                    "text_number": 4,
+                                    "text_str": "Fragment dokumentu z kolekcji Moje dokumenty",
+                                    "score": 0.95,
+                                },
+                                "2": {
+                                    "n": 2,
+                                    "document_name": "[Sztywny podział] doc-c.pdf",
+                                    "original_document_name": "doc-c.pdf",
+                                    "collection_name": "user_strict",
+                                    "collection_display_name": "Sztywny podział",
+                                    "page_number": 3,
+                                    "text_number": 7,
+                                    "text_str": "Fragment dokumentu z kolekcji Sztywny podział",
+                                    "score": 0.82,
+                                },
+                            }
+                        },
+                    }
                 }
-            }
+            else:
+                answer_text = (
+                    f"Odpowiedź na pytanie: {question} na podstawie [doc-a.pdf]."
+                )
+                msg_state = {
+                    "rag_message_state": {
+                        "sse_answer": {
+                            "id": answer_id,
+                            "generation_time": "00:00:01.25",
+                        },
+                        "sse_response": {
+                            "detailed_results_json": {
+                                "1": {
+                                    "document_name": "doc-a.pdf",
+                                    "page_number": 2,
+                                    "text_number": 4,
+                                    "text_str": "Fragment dokumentu ofertowego",
+                                    "score": 0.95,
+                                },
+                                "2": {
+                                    "document_name": "doc-a.pdf",
+                                    "page_number": 5,
+                                    "text_number": 11,
+                                    "text_str": "Drugi fragment dokumentu ofertowego o akceptacji",
+                                    "score": 0.82,
+                                },
+                            }
+                        },
+                    }
+                }
             user_msg["state"] = msg_state
             asst_msg = {
                 "id": answer_id,

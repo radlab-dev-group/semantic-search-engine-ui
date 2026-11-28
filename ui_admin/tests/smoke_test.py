@@ -2864,6 +2864,74 @@ def main() -> int:
             del_chat_res.json().get("status") is True,
             str(del_chat_res.text),
         )
+
+        # --- Chat with multiple collections ---------------------------------- #
+        chat_multi_page = client.get(
+            "/chat?collection_names=user_col&collection_names=user_strict"
+        )
+        check(
+            "chat page accepts multiple collections and shows the multi banner",
+            chat_multi_page.status_code == 200
+            and (
+                "Przeszukiwane kolekcje (2)" in chat_multi_page.text
+                or "Searched collections (2)" in chat_multi_page.text
+            )
+            and "Moje dokumenty" in chat_multi_page.text
+            and "Sztywny podział" in chat_multi_page.text
+            and chat_multi_page.text.count('name="collection_names"') >= 2
+            and 'data-banner-meta hidden' in chat_multi_page.text,
+            chat_multi_page.text[:400],
+        )
+        ask_multi_res = client.post(
+            "/chat/ask",
+            data={
+                "collection_names": ["user_col", "user_strict"],
+                "multi_collection_mode": "per_collection",
+                "question": "Jak działa proces w obu kolekcjach?",
+                "results_count": "5",
+                "hybrid_search": "on",
+                "use_qa_generative": "on",
+            },
+        )
+        ask_multi_json = ask_multi_res.json()
+        check(
+            "chat ask endpoint generates a multi-collection answer with numbered citations",
+            ask_multi_json.get("status") is True
+            and "[1]" in (ask_multi_json.get("assistant_message") or "")
+            and ask_multi_json.get("chat_id") is not None
+            and len(ask_multi_json.get("groups", [])) == 2
+            and {g.get("collection_name") for g in ask_multi_json["groups"]}
+            == {"user_col", "user_strict"}
+            and "fn-badge" in (ask_multi_json.get("html") or ""),
+            str(ask_multi_json)[:600],
+        )
+        new_chat_req = last_request("POST", "new_chat")
+        add_msg_req = last_request("POST", "add_user_message")
+        check(
+            "chat backend receives collection_names and multi_collection_mode",
+            new_chat_req.get("body", {}).get("collection_names")
+            == ["user_col", "user_strict"]
+            and new_chat_req.get("body", {}).get("collection_name") == "user_col"
+            and new_chat_req.get("body", {}).get("multi_collection_mode")
+            == "per_collection"
+            and add_msg_req.get("body", {}).get("collection_names")
+            == ["user_col", "user_strict"]
+            and add_msg_req.get("body", {}).get("multi_collection_mode")
+            == "per_collection",
+            str({"new_chat": new_chat_req.get("body"),
+                 "add_user_message": add_msg_req.get("body")})[:600],
+        )
+        chat_hist_multi = client.get(
+            "/chat/history?collection_names=user_col&collection_names=user_strict"
+        ).text
+        check(
+            "chat history with multiple collections lists the multi-collection chat",
+            "Jak działa proces w obu kolekcjach?" in chat_hist_multi,
+            chat_hist_multi[:400],
+        )
+        chat_id_multi = ask_multi_json.get("chat_id")
+        if chat_id_multi:
+            client.post("/chat/delete", json={"chat_id": chat_id_multi})
         # --- Interface language (pl / en) ---------------------------------- #
         check_i18n(client)
 
