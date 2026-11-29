@@ -1209,6 +1209,414 @@ def check_indexing(client) -> None:
         server.sse_api_engine.indexing_status = original
 
 
+SETTINGS_KEYS = (
+    "params.settings_save",
+    "params.settings_save_title",
+    "params.settings_confirm_title",
+    "params.settings_confirm_ok",
+    "params.settings_error_no_collection",
+    "params.settings_error_unknown",
+    "params.settings_error_range",
+    "params.settings_error_not_owner",
+    "params.settings_saved_one",
+    "params.settings_saved_many",
+    "params.settings_saved_partial",
+    "params.settings_failed",
+    "params.settings_failed_detail",
+    "js.settings_save",
+    "js.settings_save_multi",
+    "js.settings_none",
+    "js.settings_saved_in",
+    "js.settings_defaults_in",
+    "js.settings_merged",
+    "js.settings_dirty",
+    "js.settings_saving",
+    "js.settings_saved",
+    "js.settings_failed",
+    "js.settings_confirm_multi",
+)
+
+
+def check_collection_settings(client) -> None:
+    """Settings saved on a collection: loaded into the panel, saved back."""
+    import copy
+
+    from core import collection_settings as cs
+    from core import i18n
+    from tests import mock_sse_backend as mock_backend
+
+    original = copy.deepcopy(COLLECTIONS)
+
+    def settings_json(html: str) -> dict:
+        found = re.search(
+            r'<script type="application/json" id="collection-settings-data">'
+            r"(.*?)</script>",
+            html,
+            re.S,
+        )
+        return json.loads(found.group(1)) if found else {}
+
+    def requests_to(endpoint: str) -> list:
+        return [
+            entry
+            for entry in REQUEST_LOG
+            if entry["method"] == "POST" and entry["path"].endswith(endpoint)
+        ]
+
+    # --- the mapping of a profile onto the panel ---------------------------- #
+    defaults = cs.default_fields(["llama-8b", "qwen-7b"])
+    fields = cs.fields_from_profiles(
+        {"max_results": 500, "rerank_results": True, "categories": ["x", None]},
+        {"temperature": 0.25, "max_new_tokens": 300, "top_k": "7"},
+        defaults,
+    )
+    check(
+        "a saved profile fills the panel, the defaults fill the rest",
+        fields["results_count"] == str(server.constants.MAX_RESULTS_LIMIT)
+        and fields["rerank_results"] is True
+        and fields["hybrid_search"] is True
+        and fields["categories"] == ["x"]
+        and fields["temperature"] == "0.25"
+        and fields["top_k"] == "7"
+        and fields["set_max_new_tokens"] is True
+        and fields["max_new_tokens"] == "300"
+        and fields["qa_gen_model"] == "llama-8b"
+        and fields["min_similarity"] == str(server.constants.DEFAULT_MIN_SIMILARITY),
+        str(fields),
+    )
+    data = {
+        "collections": {
+            "a": {"fields": dict(defaults, results_count="10", min_similarity="0.6",
+                                 hybrid_search=False, rerank_results=False,
+                                 temperature="0.2", categories=["k"])},
+            "b": {"fields": dict(defaults, results_count="30", min_similarity="0.3",
+                                 hybrid_search=False, rerank_results=True,
+                                 temperature="0.9", categories=["m"])},
+        },
+        "defaults": defaults,
+    }
+    merged = cs.expected_fields(data, ["b", "a"])
+    check(
+        "several collections: larger limit, smaller cutoff, OR of the switches",
+        merged["results_count"] == "30"
+        and merged["min_similarity"] == "0.3"
+        and merged["rerank_results"] is True
+        and merged["hybrid_search"] is False
+        # the rest from the first collection of the list, filters not merged
+        and merged["temperature"] == "0.2"
+        and merged["categories"] == []
+        and cs.expected_fields(data, ["b"])["categories"] == ["m"]
+        and cs.expected_fields(data, [])["results_count"] == defaults["results_count"],
+        str(merged),
+    )
+
+    form = {
+        "results_count": "12",
+        "min_similarity": "0.4",
+        "hybrid_search": "on",
+        "perc_rank_to_gen_qa": "70",
+        "temperature": "0.3",
+        "top_p": "0.8",
+        "top_k": "40",
+        "typical_p": "1.0",
+        "repetition_penalty": "1.1",
+        "qa_gen_model": "llama-8b",
+        "lang_options": "pl",
+        "use_qa_generative": "on",
+    }
+    search, generation, problems = cs.profile_from_form(form, include_scope=False)
+    check(
+        "the panel becomes a profile of the engine",
+        not problems
+        and search
+        == {
+            "max_results": 12,
+            "hybrid_search": True,
+            "rerank_results": False,
+            "return_with_factored_fields": False,
+            "min_similarity": 0.4,
+        }
+        and generation["percentage_rank_mass"] == 70
+        and generation["generative_model"] == "llama-8b"
+        and generation["translate_answer"] is False
+        and "max_new_tokens" not in generation
+        and "use_qa_generative" not in generation,
+        f"{search} {generation} {problems}",
+    )
+    _, generation, _ = cs.profile_from_form(
+        form, include_scope=False, saved_generation={"max_new_tokens": 512}
+    )
+    check(
+        "an unpinned max_new_tokens removes the saved value (null)",
+        "max_new_tokens" in generation and generation["max_new_tokens"] is None,
+        str(generation),
+    )
+    _, _, problems = cs.profile_from_form(
+        dict(form, top_p="0", typical_p="1.5"), include_scope=False
+    )
+    check(
+        "values the engine refuses are named with its range",
+        [(p["field"], p["range"]) for p in problems]
+        == [("top_p", "(0, 1]"), ("typical_p", "(0, 1]")],
+        str(problems),
+    )
+
+    # --- the panel shows the settings of the shown collection --------------- #
+    client.post(
+        "/search",
+        data={
+            "collection_name": "user_col",
+            "collection_names": ["user_col"],
+            "question": "pytanie",
+            "results_count": "30",
+            "hybrid_search": "on",
+        },
+    )
+    manuals_html = client.get("/search?collection_name=user_manuals").text
+    check(
+        "another collection loads its saved settings instead of the last search",
+        'name="results_count" value="15"' in manuals_html
+        and 'name="min_similarity" value="0.35"' in manuals_html
+        and 'name="rerank_results" checked' in manuals_html
+        and 'name="hybrid_search" checked' not in manuals_html
+        and 'value="qwen-7b" selected' in manuals_html
+        and 'name="temperature" min="0.0" max="2.0" step="0.01" value="0.2"'
+        in manuals_html
+        and 'name="set_max_new_tokens" checked' in manuals_html
+        and 'name="max_new_tokens" min="10"' in manuals_html
+        and 'value="512"' in manuals_html
+        and re.search(r'value="b"\s+selected', manuals_html) is not None,
+        "",
+    )
+    data = settings_json(manuals_html)
+    check(
+        "the page carries the settings of every collection for app.js",
+        "data-settings-bar hidden" in manuals_html
+        and 'data-settings-save' in manuals_html
+        and data.get("collections", {}).get("user_manuals", {}).get("saved") is True
+        and data["collections"]["user_col"]["saved"] is False
+        and data["collections"]["user_manuals"]["fields"]["results_count"] == "15"
+        and data["merge"]["results_count"] == "max"
+        and "categories" in data["scoped"]
+        and set(data["fields"]) == set(cs.FIELDS),
+        str(data)[:300],
+    )
+    remembered = client.get("/search").text
+    check(
+        "the remembered panel comes back for the collection it was chosen for",
+        'name="results_count" value="30"' in remembered
+        and 'name="rerank_results" checked' not in remembered,
+        "",
+    )
+    merged_html = client.get(
+        "/search?collection_names=user_manuals&collection_names=user_col"
+    ).text
+    check(
+        "several collections show their merged settings",
+        'name="results_count" value="15"' in merged_html
+        and 'name="min_similarity" value="0.35"' in merged_html
+        and 'name="rerank_results" checked' in merged_html
+        and 'name="hybrid_search" checked' in merged_html
+        and "data-multi-coll-scope" in merged_html,
+        "",
+    )
+    chat_html = client.get("/chat?collection_name=user_manuals").text
+    check(
+        "the chat panel loads the settings of its collection too",
+        'name="results_count" value="15"' in chat_html
+        and "collection-settings-data" in chat_html,
+        "",
+    )
+
+    # --- saving ---------------------------------------------------------------- #
+    response = client.post(
+        "/collections/settings",
+        data=dict(
+            form,
+            collection_names=["user_col"],
+            collection_name="user_col",
+            rerank_results="on",
+            categories=["a"],
+            set_max_new_tokens="on",
+            max_new_tokens="256",
+            use_doc_names_in_response="on",
+            question="ignored",
+        ),
+        headers={"Accept": "application/json"},
+    )
+    payload = response.json()
+    sent = last_request("POST", "api/set_collection_options").get("body", {})
+    check(
+        "the panel is saved in the collection (default endpoint path)",
+        response.status_code == 200
+        and payload.get("status") is True
+        and payload.get("saved") == ["user_col"]
+        and "Moje dokumenty" in payload.get("message", "")
+        and sent.get("collection_name") == "user_col"
+        and sent.get("search_options")
+        == {
+            "max_results": 12,
+            "hybrid_search": True,
+            "rerank_results": True,
+            "return_with_factored_fields": False,
+            "min_similarity": 0.4,
+            "categories": ["a"],
+            "documents": [],
+        }
+        and sent.get("generation_options", {}).get("max_new_tokens") == 256
+        and sent["generation_options"].get("use_doc_names_in_response") is True
+        and "use_qa_generative" not in sent["generation_options"],
+        f"{response.status_code} {payload} {sent}",
+    )
+    entry = payload.get("collections", {}).get("user_col", {})
+    check(
+        "the answer carries the new panel of the saved collection",
+        entry.get("saved") is True
+        and entry.get("fields", {}).get("results_count") == "12"
+        and entry["fields"].get("categories") == ["a"]
+        and entry["fields"].get("set_max_new_tokens") is True,
+        str(entry),
+    )
+    response = client.post(
+        "/collections/settings",
+        data=dict(form, collection_names=["user_col"]),
+        headers={"Accept": "application/json"},
+    )
+    stored = next(c for c in COLLECTIONS if c["name"] == "user_col")["metadata_json"]
+    check(
+        "unpinning max_new_tokens removes it from the saved settings",
+        response.json().get("status") is True
+        and last_request("POST", "api/set_collection_options")["body"][
+            "generation_options"
+        ].get("max_new_tokens", "absent")
+        is None
+        and "max_new_tokens" not in stored["default_generation_options"]
+        and stored["default_search_options"]["categories"] == [],
+        str(stored),
+    )
+
+    before = len(requests_to("api/set_collection_options"))
+    response = client.post(
+        "/collections/settings",
+        data=dict(form, collection_names=["user_col", "user_notes"], categories=["a"]),
+        headers={"Accept": "application/json"},
+    )
+    multi_requests = requests_to("api/set_collection_options")[before:]
+    check(
+        "several collections get the same settings, their filters stay",
+        response.status_code == 200
+        and response.json().get("saved") == ["user_col", "user_notes"]
+        and response.json().get("message") == "Settings saved in 2 collections."
+        and [r["body"]["collection_name"] for r in multi_requests]
+        == ["user_col", "user_notes"]
+        and all(
+            "categories" not in r["body"]["search_options"]
+            and "documents" not in r["body"]["search_options"]
+            for r in multi_requests
+        ),
+        str(response.json()),
+    )
+    response = client.post(
+        "/collections/settings",
+        data=dict(form, collection_names=["user_notes", "user_live"]),
+        headers={"Accept": "application/json"},
+    )
+    payload = response.json()
+    check(
+        "a collection which cannot be changed is reported, the others are saved",
+        response.status_code == 200
+        and payload.get("status") is False
+        and payload.get("saved") == ["user_notes"]
+        and [item["name"] for item in payload.get("failed", [])] == ["user_live"]
+        and payload["failed"][0]["error"]
+        == "Only the owner of the collection can change its settings."
+        and "1 of 2" in payload.get("message", ""),
+        str(payload),
+    )
+    response = client.post(
+        "/collections/settings",
+        data=dict(form, collection_names=["user_live"]),
+        headers={"Accept": "application/json"},
+    )
+    check(
+        "nothing saved -> an error answer",
+        response.status_code == 502
+        and response.json().get("status") is False
+        and "Indeksowanie w toku" in response.json().get("message", ""),
+        str(response.json()),
+    )
+    before = len(requests_to("api/set_collection_options"))
+    response = client.post(
+        "/collections/settings",
+        data=dict(form, collection_names=["user_col"], top_p="0"),
+        headers={"Accept": "application/json"},
+    )
+    check(
+        "a value outside the range of the engine is refused before saving",
+        response.status_code == 400
+        and "top_p" in response.json().get("error", "")
+        and "(0, 1]" in response.json().get("error", "")
+        and len(requests_to("api/set_collection_options")) == before,
+        str(response.json()),
+    )
+    response = client.post(
+        "/collections/settings", data=form, headers={"Accept": "application/json"}
+    )
+    check(
+        "saving needs a collection",
+        response.status_code == 400 and response.json().get("status") is False,
+        str(response.status_code),
+    )
+    response = client.post(
+        "/collections/settings",
+        data=dict(form, collection_names=["no_such_collection"]),
+        headers={"Accept": "application/json"},
+    )
+    check(
+        "an unknown collection is refused",
+        response.status_code == 400
+        and "no_such_collection" in response.json().get("error", ""),
+        str(response.json()),
+    )
+    with TestClient(server.app) as anonymous:
+        response = anonymous.post("/collections/settings", data=form)
+        check(
+            "saving asks for a login first",
+            response.status_code == 401 and response.json().get("login") is True,
+            str(response.status_code),
+        )
+
+    # --- an engine without collection settings ------------------------------ #
+    mock_backend.PROFILES_SUPPORTED[0] = False
+    try:
+        old_html = client.get("/search?collection_name=user_manuals").text
+        check(
+            "an engine without collection settings keeps the old panel",
+            "data-settings-bar" not in old_html
+            and "collection-settings-data" not in old_html
+            and 'name="results_count" value="15"' not in old_html,
+            "",
+        )
+    finally:
+        mock_backend.PROFILES_SUPPORTED[0] = True
+
+    en, pl = i18n.catalog("en"), i18n.catalog("pl")
+    check(
+        "collection settings texts exist in both languages",
+        all(
+            isinstance(en.get(key), str)
+            and en[key]
+            and isinstance(pl.get(key), str)
+            and pl[key]
+            and en[key] != pl[key]
+            for key in SETTINGS_KEYS
+        ),
+        str([key for key in SETTINGS_KEYS if key not in en or key not in pl]),
+    )
+
+    COLLECTIONS[:] = original
+
+
 def main() -> int:
     with TestClient(server.app) as client:
         # --- Login page / auth guard --------------------------------------- #
@@ -2944,6 +3352,9 @@ def main() -> int:
 
         # --- Multi-collection search ---------------------------------------- #
         check_multi_collection(client)
+
+        # --- Settings saved on a collection ---------------------------------- #
+        check_collection_settings(client)
 
         response = client.get("/logout", follow_redirects=False)
         check(
