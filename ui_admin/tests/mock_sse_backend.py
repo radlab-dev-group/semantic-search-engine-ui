@@ -129,6 +129,119 @@ GENEATIVE_ANSWER = """## Podsumowanie
 Więcej w [dokumentacji](https://example.com/docs).
 """
 
+#: Scores and human-readable names used by the multi-collection fake.  Each
+#: collection has a distinct score range, so a global cutoff is observable by
+#: the UI smoke test and a per-collection pool keeps both collections visible.
+MULTI_COLLECTION_CONTEXT = {}
+MULTI_COLLECTION_FIXTURE = {
+    "user_col": {
+        "display_name": "Moje dokumenty",
+        "documents": [
+            ("doc-a.pdf", 0.31),
+            ("doc-b.pdf", 0.87),
+        ],
+    },
+    "user_strict": {
+        "display_name": "Sztywny podział",
+        "documents": [
+            ("doc-c.pdf", 0.62),
+            ("doc-d.pdf", 0.74),
+        ],
+    },
+}
+
+
+def _multi_collection_response(collection_ids, mode="global_limit", limit=3):
+    """Merge fake per-collection results like the real engine endpoint."""
+    hits = []
+    stats = {}
+    for index, name in enumerate(collection_ids, start=1):
+        fixture = MULTI_COLLECTION_FIXTURE[name]
+        display = fixture["display_name"]
+        for doc_name, score in fixture["documents"]:
+            document_label = f"[{display}] {doc_name}"
+            hits.append(
+                {
+                    "score": score,
+                    "text": f"Fragment z {display}: {doc_name}",
+                    "page": index,
+                    "document_name": document_label,
+                    "original_document_name": doc_name,
+                    "collection_name": name,
+                    "collection_display_name": display,
+                }
+            )
+            stats[document_label] = {
+                "score_weighted": score,
+                "pages": index,
+                "original_document_name": doc_name,
+                "collection_name": name,
+                "collection_display_name": display,
+            }
+    if mode == "global_limit":
+        hits = sorted(hits, key=lambda hit: -hit["score"])[:limit]
+    elif mode == "per_collection":
+        pooled = []
+        for name in collection_ids:
+            pooled.extend(
+                [hit for hit in hits if hit["collection_name"] == name][:limit]
+            )
+        hits = pooled
+    kept_names = {hit["document_name"] for hit in hits}
+    stats = {key: value for key, value in stats.items() if key in kept_names}
+    total = sum(value["score_weighted"] for value in stats.values()) or 1.0
+    for value in stats.values():
+        value["score_weighted_scaled"] = value["score_weighted"] / total
+    return {
+        "query_response_id": 43,
+        "results": {
+            "stats": stats,
+            "detailed_results": {
+                str(index): hit for index, hit in enumerate(hits, start=1)
+            },
+        },
+    }
+
+
+def _multi_collection_answer(collections, mode):
+    """Markdown answer with both citation forms the UI must parse."""
+    source_parts = [
+        "[[Kolekcja: {}] {}; [Kolekcja: {}] {}]".format(
+            MULTI_COLLECTION_FIXTURE[collections[0]]["display_name"],
+            MULTI_COLLECTION_FIXTURE[collections[0]]["documents"][0][0],
+            MULTI_COLLECTION_FIXTURE[collections[1]]["display_name"],
+            MULTI_COLLECTION_FIXTURE[collections[1]]["documents"][0][0],
+        )
+    ]
+    citations = [
+        {
+            "n": index,
+            "document_name": f"[{MULTI_COLLECTION_FIXTURE[name]['display_name']}] {doc_name}",
+            "original_document_name": doc_name,
+            "collection_name": name,
+            "collection_display_name": MULTI_COLLECTION_FIXTURE[name]["display_name"],
+            "page_number": index,
+            "text_str": f"Fragment z {name}",
+        }
+        for index, (name, (doc_name, _score)) in enumerate(
+            [
+                (name, MULTI_COLLECTION_FIXTURE[name]["documents"][0])
+                for name in collections
+            ],
+            start=1,
+        )
+    ]
+    return {
+        "answer": (
+            "To jest odpowiedź oparta na dwóch kolekcjach [1][2]. "
+            f"Starszy format {source_parts[0]} również prowadzi do [1]. "
+            f"Tryb: {mode}."
+        ),
+        "generation_time": 1.25,
+        "citations": citations,
+    }
+
+
 SEARCH_RESPONSE = {
     "query_response_id": 42,
     "results": {
@@ -720,11 +833,12 @@ class MockHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b""
         content_type = self.headers.get("Content-Type", "")
         if content_type.startswith("application/x-www-form-urlencoded"):
+            parsed = parse_qs(raw.decode("utf-8"), keep_blank_values=True)
+            # Most fields are single-valued; repeated fields (the collection
+            # picker checkboxes) are kept as lists for request assertions.
             return {
-                k: v[-1]
-                for k, v in parse_qs(
-                    raw.decode("utf-8"), keep_blank_values=True
-                ).items()
+                k: (values if len(values) > 1 else values[-1])
+                for k, values in parsed.items()
             }
         if "application/json" in content_type:
             try:
@@ -928,6 +1042,15 @@ class MockHandler(BaseHTTPRequestHandler):
                     {
                         "chat_id": chat_id,
                         "collection_name": chat.get("collection_name"),
+                        "collection_names": chat.get("collection_names") or [
+                            name
+                            for name in [chat.get("collection_name")]
+                            if name
+                        ],
+                        "multi_collection_mode": (chat.get("search_options") or {})
+                        .get("multi_collection_mode")
+                        if isinstance(chat.get("search_options"), dict)
+                        else None,
                         "title": chat.get("title"),
                         "created_on": chat.get("created_on"),
                         "is_read_only": False,
@@ -1025,8 +1148,52 @@ class MockHandler(BaseHTTPRequestHandler):
                         ],
                     }
                 )
+            raw_names = body.get("collection_names")
+            try:
+                names = (
+                    json.loads(raw_names)
+                    if isinstance(raw_names, str)
+                    else list(raw_names or [])
+                )
+            except (TypeError, ValueError):
+                names = []
+            names = [name for name in names if name in MULTI_COLLECTION_FIXTURE]
+            if len(names) > 1:
+                options = {}
+                try:
+                    options = json.loads(body.get("options") or "{}")
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    limit = max(1, int(options.get("max_results") or 3))
+                except (TypeError, ValueError):
+                    limit = 3
+                mode = options.get("multi_collection_mode", "global_limit")
+                MULTI_COLLECTION_CONTEXT.update(
+                    {"collections": names, "mode": mode, "limit": limit}
+                )
+                return self._send(
+                    _ok(
+                        _multi_collection_response(
+                            names, mode=mode, limit=limit
+                        )
+                    )
+                )
+            MULTI_COLLECTION_CONTEXT.clear()
             return self._send(_ok(SEARCH_RESPONSE))
         if ep == "generative_answer":
+            if MULTI_COLLECTION_CONTEXT:
+                return self._send(
+                    _ok(
+                        {
+                            "response_id": 99,
+                            **_multi_collection_answer(
+                                MULTI_COLLECTION_CONTEXT["collections"],
+                                MULTI_COLLECTION_CONTEXT["mode"],
+                            ),
+                        }
+                    )
+                )
             return self._send(
                 _ok(
                     {
@@ -1122,9 +1289,15 @@ class MockHandler(BaseHTTPRequestHandler):
         if ep == "new_chat":
             chat_id = max(MOCK_CHATS.keys(), default=0) + 1
             col = body.get("collection_name", "user_col")
+            names = body.get("collection_names") or [col]
+            if not isinstance(names, list):
+                names = [str(names)]
+            names = list(dict.fromkeys(str(name) for name in names if str(name)))
+            col = names[0] if names else col
             MOCK_CHATS[chat_id] = {
                 "id": chat_id,
                 "collection_name": col,
+                "collection_names": names,
                 "title": "",
                 "created_on": "2026-11-08T19:00:00Z",
                 "options": body.get("options", {}),
@@ -1136,9 +1309,15 @@ class MockHandler(BaseHTTPRequestHandler):
             chat_id = int(body.get("chat_id", 1))
             if chat_id not in MOCK_CHATS:
                 col = body.get("collection_name", "user_col")
+                names = body.get("collection_names") or [col]
+                if not isinstance(names, list):
+                    names = [str(names)]
+                names = list(dict.fromkeys(str(name) for name in names if str(name)))
+                col = names[0] if names else col
                 MOCK_CHATS[chat_id] = {
                     "id": chat_id,
                     "collection_name": col,
+                    "collection_names": names,
                     "title": "",
                     "created_on": "2026-11-08T19:00:00Z",
                     "options": body.get("options", {}),
@@ -1146,6 +1325,16 @@ class MockHandler(BaseHTTPRequestHandler):
                     "messages": [],
                 }
             chat = MOCK_CHATS[chat_id]
+            names = body.get("collection_names") or chat.get("collection_names")
+            if not names:
+                names = [body.get("collection_name") or chat.get("collection_name")]
+            if not isinstance(names, list):
+                names = [str(names)]
+            names = list(dict.fromkeys(str(name) for name in names if str(name)))
+            chat["collection_names"] = names
+            chat["collection_name"] = names[0] if names else chat.get("collection_name")
+            if isinstance(chat.get("search_options"), dict):
+                chat["search_options"] = dict(chat["search_options"], collection_names=names)
             question = body.get("user_message", "")
             if not chat["title"]:
                 chat["title"] = question[:80]
@@ -1157,36 +1346,73 @@ class MockHandler(BaseHTTPRequestHandler):
             }
             chat["messages"].append(user_msg)
 
-            answer_text = (
-                f"Odpowiedź na pytanie: {question} na podstawie [doc-a.pdf]."
-            )
             answer_id = 200 + len(chat["messages"])
-            msg_state = {
-                "rag_message_state": {
-                    "sse_answer": {
-                        "id": answer_id,
-                        "generation_time": "00:00:01.25",
-                    },
-                    "sse_response": {
-                        "detailed_results_json": {
-                            "1": {
-                                "document_name": "doc-a.pdf",
-                                "page_number": 2,
-                                "text_number": 4,
-                                "text_str": "Fragment dokumentu ofertowego",
-                                "score": 0.95,
-                            },
-                            "2": {
-                                "document_name": "doc-a.pdf",
-                                "page_number": 5,
-                                "text_number": 11,
-                                "text_str": "Drugi fragment dokumentu ofertowego o akceptacji",
-                                "score": 0.82,
-                            },
-                        }
-                    },
+            if len(names) > 1:
+                answer_text = f"Odpowiedź na pytanie: {question} na podstawie [1][2]."
+                msg_state = {
+                    "rag_message_state": {
+                        "sse_answer": {
+                            "id": answer_id,
+                            "generation_time": "00:00:01.25",
+                        },
+                        "sse_response": {
+                            "detailed_results_json": {
+                                "1": {
+                                    "n": 1,
+                                    "document_name": "[Moje dokumenty] doc-a.pdf",
+                                    "original_document_name": "doc-a.pdf",
+                                    "collection_name": "user_col",
+                                    "collection_display_name": "Moje dokumenty",
+                                    "page_number": 2,
+                                    "text_number": 4,
+                                    "text_str": "Fragment dokumentu z kolekcji Moje dokumenty",
+                                    "score": 0.95,
+                                },
+                                "2": {
+                                    "n": 2,
+                                    "document_name": "[Sztywny podział] doc-c.pdf",
+                                    "original_document_name": "doc-c.pdf",
+                                    "collection_name": "user_strict",
+                                    "collection_display_name": "Sztywny podział",
+                                    "page_number": 3,
+                                    "text_number": 7,
+                                    "text_str": "Fragment dokumentu z kolekcji Sztywny podział",
+                                    "score": 0.82,
+                                },
+                            }
+                        },
+                    }
                 }
-            }
+            else:
+                answer_text = (
+                    f"Odpowiedź na pytanie: {question} na podstawie [doc-a.pdf]."
+                )
+                msg_state = {
+                    "rag_message_state": {
+                        "sse_answer": {
+                            "id": answer_id,
+                            "generation_time": "00:00:01.25",
+                        },
+                        "sse_response": {
+                            "detailed_results_json": {
+                                "1": {
+                                    "document_name": "doc-a.pdf",
+                                    "page_number": 2,
+                                    "text_number": 4,
+                                    "text_str": "Fragment dokumentu ofertowego",
+                                    "score": 0.95,
+                                },
+                                "2": {
+                                    "document_name": "doc-a.pdf",
+                                    "page_number": 5,
+                                    "text_number": 11,
+                                    "text_str": "Drugi fragment dokumentu ofertowego o akceptacji",
+                                    "score": 0.82,
+                                },
+                            }
+                        },
+                    }
+                }
             user_msg["state"] = msg_state
             asst_msg = {
                 "id": answer_id,

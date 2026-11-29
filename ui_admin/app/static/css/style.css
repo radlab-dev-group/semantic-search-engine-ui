@@ -8656,6 +8656,134 @@ input.is-invalid:focus {
 }
 
 /* --------------------------------------------------------------------------
+   18b. Multi-collection search
+   -------------------------------------------------------------------------- */
+.coll-picker {
+  margin-bottom: var(--space-2);
+}
+
+.coll-picker-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: stretch;
+  gap: var(--space-2);
+  padding: 0.4rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.coll-picker-bar input[type="search"] {
+  width: 100%;
+  min-width: 0;
+  padding: 0.4rem 0.65rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  font-size: 0.84rem;
+}
+
+.coll-select-actions {
+  display: flex;
+  gap: 0.35rem;
+}
+
+.coll-select-actions .btn {
+  flex: 1 1 0;
+  justify-content: center;
+  min-height: 1.85rem;
+  padding: 0.2rem 0.35rem;
+  font-size: 0.74rem;
+  white-space: nowrap;
+}
+
+.coll-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  width: 100%;
+  padding: 0.35rem 0.5rem;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  font-size: 0.85rem;
+  transition: background 0.15s var(--ease);
+}
+
+.coll-picker-item:hover {
+  background: var(--bg-inset);
+}
+
+.coll-picker-item:has(input:checked) {
+  background: rgb(124 108 255 / 12%);
+  font-weight: 600;
+}
+
+.coll-picker-item input[type="checkbox"] {
+  cursor: pointer;
+  accent-color: var(--brand-500);
+}
+
+.coll-picker-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.multi-coll-mode-group {
+  margin-top: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px dashed var(--border);
+}
+
+.coll-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.hit__coll-badge {
+  margin-right: 0.35rem;
+  vertical-align: middle;
+}
+
+.answer__citations {
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.citations-list {
+  list-style: none;
+  padding: 0;
+  margin: var(--space-2) 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.citation-item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-size: 0.9rem;
+  scroll-margin-top: 6rem;
+}
+
+.citation-item.is-highlighted {
+  border-radius: var(--radius-xs);
+  box-shadow: 0 0 0 2px rgb(124 108 255 / 22%);
+  background: rgb(124 108 255 / 8%);
+}
+
+.citation-item__ref {
+  text-decoration: none;
+}
+
+.answer-fn-badge {
+  text-decoration: none;
+}
+
+/* --------------------------------------------------------------------------
    19. Print
    -------------------------------------------------------------------------- */
 @media print {

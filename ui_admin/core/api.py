@@ -31,6 +31,18 @@ import json
 import requests
 
 
+def clean_name_list(names, fallback: str | None = None) -> list[str]:
+    """Unique, non-empty collection names, keeping the caller's order."""
+    if names is None:
+        names = [fallback] if fallback else []
+    elif isinstance(names, str):
+        names = [names]
+    cleaned = [str(name).strip() for name in names if str(name or "").strip()]
+    if not cleaned and fallback:
+        cleaned = [str(fallback).strip()]
+    return list(dict.fromkeys(cleaned))
+
+
 class ApiConfiguration:
     API_EP_FIELD = "ep"
     API_HOST_FIELD = "host"
@@ -409,16 +421,46 @@ class SemanticSearchEngineAPI(BaseApiInterface):
         return response
 
     def search_answer_with_options(
-        self, token: str, collection_name: str, question: str, options: dict
+        self,
+        token: str,
+        collection_name: str | list[str],
+        question: str,
+        options: dict,
+        multi_collection_mode: str = "global_limit",
     ):
         options = dict(options)
         options["convert_to_display"] = True
+        options.pop("multi_collection_mode", None)
+
+        if isinstance(collection_name, (list, tuple)):
+            coll_list = [
+                str(name).strip() for name in collection_name if str(name).strip()
+            ]
+            coll_list = list(dict.fromkeys(coll_list))
+            primary_name = coll_list[0] if coll_list else ""
+        else:
+            coll_list = []
+            primary_name = str(collection_name or "")
+
         data = {
-            "collection_name": collection_name,
+            "collection_name": primary_name,
             "query_str": question,
-            "options": json.dumps(options),
             "ignore_question_lang_detect": True,
         }
+        mode = (
+            multi_collection_mode
+            if multi_collection_mode in ("per_collection", "global_limit")
+            else "global_limit"
+        )
+        # The engine reads the mode from options (and accepts the top-level
+        # field for older deployments); the list is JSON-encoded because the
+        # request is form-encoded.  Sending the mode also for one collection
+        # keeps the payload of the UI client stable.
+        options["multi_collection_mode"] = mode
+        if len(coll_list) > 1:
+            data["collection_names"] = json.dumps(coll_list)
+            data["multi_collection_mode"] = mode
+        data["options"] = json.dumps(options)
         response = self.general_call_post(
             token=token,
             api_call_url=self._api_host,
@@ -623,12 +665,19 @@ class SemanticSearchEngineAPI(BaseApiInterface):
         self,
         token: str,
         collection_name: str,
+        collection_names: list[str] | None = None,
+        multi_collection_mode: str | None = None,
         options: dict | None = None,
         search_options: dict | None = None,
         lang: str | None = None,
     ):
         """Start a new chat session."""
-        payload: dict = {"collection_name": collection_name}
+        names = clean_name_list(collection_names, collection_name)
+        payload: dict = {"collection_name": names[0] if names else collection_name}
+        if len(names) > 1:
+            payload["collection_names"] = names
+            if multi_collection_mode in ("per_collection", "global_limit"):
+                payload["multi_collection_mode"] = multi_collection_mode
         if options is not None:
             payload["options"] = options
         if search_options is not None:
@@ -653,21 +702,29 @@ class SemanticSearchEngineAPI(BaseApiInterface):
         search_options: dict | None = None,
         system_prompt: str | None = None,
         collection_name: str | None = None,
+        collection_names: list[str] | None = None,
+        multi_collection_mode: str | None = None,
         lang: str | None = None,
     ):
         """Send a user message in a chat and get assistant response."""
+        names = clean_name_list(collection_names, collection_name or "")
+        primary = names[0] if names else collection_name
         payload: dict = {
             "chat_id": int(chat_id),
             "user_message": user_message,
         }
+        if len(names) > 1:
+            payload["collection_names"] = names
+            if multi_collection_mode in ("per_collection", "global_limit"):
+                payload["multi_collection_mode"] = multi_collection_mode
         if options is not None:
             payload["options"] = options
         if search_options is not None:
             payload["search_options"] = search_options
         if system_prompt is not None:
             payload["system_prompt"] = system_prompt
-        if collection_name is not None:
-            payload["collection_name"] = collection_name
+        if primary:
+            payload["collection_name"] = primary
         if lang:
             payload["lang"] = lang
         response = self.general_call_post(

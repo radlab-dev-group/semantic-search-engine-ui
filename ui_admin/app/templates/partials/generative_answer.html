@@ -45,7 +45,32 @@
         <p class="section-title">{{ t('search.answer_ready') }}</p>
         <button type="button" class="btn btn--ghost btn--sm" data-copy="answer-body">{{ t('search.copy_answer') }}</button>
       </div>
-      <div class="markdown" id="answer-body">{{ answer | markdown }}</div>
+      <div class="markdown" id="answer-body">
+        {%- if answer_body_html is defined and answer_body_html -%}
+          {{ answer_body_html | safe }}
+        {%- else -%}
+          {{ answer | markdown }}
+        {%- endif -%}
+      </div>
+      {% set sources = answer_sources if (answer_sources is defined and answer_sources) else (qa_gen_results.citations or []) %}
+      {% if sources %}
+        <div class="answer__citations">
+          <p class="section-title">{{ t('search.citations_title') }}</p>
+          <ul class="citations-list">
+            {% for cit in sources %}
+              {% set n = cit.n or loop.index %}
+              <li class="citation-item" id="citation-{{ n }}" data-source-group="{{ n }}">
+                <a class="badge badge--stat citation-item__ref" href="#answer-body" aria-label="{{ t('search.back_to_answer') }}">[{{ n }}]</a>
+                {% if cit.collection_display_name or cit.collection_name %}
+                  <span class="badge badge--brand badge--sm">{{ t('search.collection_origin', name=(cit.collection_display_name or cit.collection_name)) }}</span>
+                {% endif %}
+                <b>{{ cit.original_document_name or cit.document_name }}</b>
+                {% if cit.page_number %}<span class="muted">{{ t('hits.page') }} {{ cit.page_number }}</span>{% endif %}
+              </li>
+            {% endfor %}
+          </ul>
+        </div>
+      {% endif %}
       <details class="expander">
         <summary>{{ t('search.show_json') }}</summary>
         <div class="expander-body">

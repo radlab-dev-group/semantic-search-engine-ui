@@ -202,22 +202,41 @@ function initViewSwitches() {
 
 /* ------------------------------------------- results: filter by document */
 function initHitFilters() {
-  document.querySelectorAll(".doc-filter").forEach((group) => {
-    const root = group.closest("[data-view-switch]") || document;
-    const chips = Array.from(group.querySelectorAll("[data-hit-filter]"));
-    chips.forEach((chip) =>
+  document.querySelectorAll("[data-view-switch]").forEach((root) => {
+    let activeDoc = "";
+    let activeColl = "";
+
+    const applyHitVisibility = () => {
+      root.querySelectorAll("[data-hit]").forEach((hit) => {
+        const matchDoc = !activeDoc || hit.dataset.doc === activeDoc;
+        const matchColl = !activeColl || hit.dataset.coll === activeColl;
+        hit.hidden = !(matchDoc && matchColl);
+      });
+    };
+
+    root.querySelectorAll(".doc-filter [data-hit-filter]").forEach((chip, _, all) => {
       chip.addEventListener("click", () => {
-        const doc = chip.dataset.hitFilter;
-        chips.forEach((other) => {
+        activeDoc = chip.dataset.hitFilter || "";
+        all.forEach((other) => {
           const active = other === chip;
           other.classList.toggle("is-active", active);
           other.setAttribute("aria-pressed", String(active));
         });
-        root.querySelectorAll("[data-hit]").forEach((hit) => {
-          hit.hidden = Boolean(doc) && hit.dataset.doc !== doc;
+        applyHitVisibility();
+      });
+    });
+
+    root.querySelectorAll(".coll-filter [data-hit-coll-filter]").forEach((chip, _, all) => {
+      chip.addEventListener("click", () => {
+        activeColl = chip.dataset.hitCollFilter || "";
+        all.forEach((other) => {
+          const active = other === chip;
+          other.classList.toggle("is-active", active);
+          other.setAttribute("aria-pressed", String(active));
         });
-      })
-    );
+        applyHitVisibility();
+      });
+    });
   });
 
   document.querySelectorAll("[data-hits]").forEach((list) => {
@@ -718,9 +737,31 @@ function groupKey(group) {
 
 function snapshotParams(panel) {
   const fields = {};
-  paramsFields(panel).forEach((field) => {
+  const allFields = paramsFields(panel);
+  const seenGroups = new Set();
+  allFields.forEach((field) => {
+    if (field.type === "radio") {
+      if (seenGroups.has(field.name)) return;
+      seenGroups.add(field.name);
+      const group = allFields.filter(
+        (other) => other.type === "radio" && other.name === field.name
+      );
+      const checked = group.find((other) => other.checked);
+      // Radio groups are remembered as the checked value, not as the value
+      // of every input (which made the last option always win).
+      if (checked) fields[field.name] = checked.value;
+      return;
+    }
     if (field.type === "checkbox") {
-      fields[field.name] = field.checked;
+      // A group of checkboxes (the collection picker) remembers the list of
+      // checked values, not the state of its last checkbox.
+      const group = allFields.filter(
+        (other) => other.type === "checkbox" && other.name === field.name
+      );
+      fields[field.name] =
+        group.length > 1
+          ? group.filter((other) => other.checked).map((other) => other.value)
+          : field.checked;
     } else if (field.multiple) {
       fields[field.name] = Array.from(field.selectedOptions, (option) => option.value);
     } else {
@@ -734,10 +775,17 @@ function snapshotParams(panel) {
   return { fields, open };
 }
 
-function restoreParams(panel, memory, collectionFromUrl) {
-  if (!memory) return;
-  const fields = memory.fields || {};
-  const open = memory.open || {};
+function restoreParams(panel, memory, collectionFromUrl, explicit = {}) {
+  const explicitCollections = Array.isArray(explicit.collections)
+    ? explicit.collections.map(String).map((name) => name.trim()).filter(Boolean)
+    : [];
+  const explicitMode = ["per_collection", "global_limit"].includes(explicit.mode)
+    ? explicit.mode
+    : "";
+  const hasExplicit = explicitCollections.length > 0 || Boolean(explicitMode);
+  if (!memory && !hasExplicit) return;
+  const fields = (memory && memory.fields) || {};
+  const open = (memory && memory.open) || {};
 
   paramsGroups(panel).forEach((group) => {
     const saved = open[groupKey(group)];
@@ -748,10 +796,16 @@ function restoreParams(panel, memory, collectionFromUrl) {
     Array.from(select.options).some((option) => option.value === String(value));
 
   // A collection named in the address (e.g. "Search" on a collection card)
-  // wins over the remembered one
+  // wins over the remembered one; the same goes for an explicit multi-collection
+  // selection in the address.
   const collection = panel.querySelector("select[name='collection_name']");
   let switched = false;
-  if (
+  if (collection && explicitCollections.length) {
+    const primary = explicitCollections[0];
+    if (collection.value !== primary && hasOption(collection, primary)) {
+      collection.value = primary;
+    }
+  } else if (
     collection
     && !collectionFromUrl
     && typeof fields.collection_name === "string"
@@ -765,9 +819,23 @@ function restoreParams(panel, memory, collectionFromUrl) {
 
   const applyField = (field) => {
     const saved = fields[field.name];
+    if (field.type === "checkbox" && field.name === "collection_names" && explicitCollections.length) {
+      field.checked = explicitCollections.includes(field.value);
+      return;
+    }
+    if (field.type === "radio" && field.name === "multi_collection_mode" && explicitMode) {
+      field.checked = explicitMode === field.value;
+      return;
+    }
     if (saved === undefined) return;
+    if (field.type === "radio") {
+      field.checked = String(saved) === String(field.value);
+      return;
+    }
     if (field.type === "checkbox") {
-      field.checked = Boolean(saved);
+      field.checked = Array.isArray(saved)
+        ? saved.map(String).includes(field.value)
+        : Boolean(saved);
     } else if (field.multiple) {
       const wanted = new Set(Array.isArray(saved) ? saved : []);
       Array.from(field.options).forEach((option) => {
@@ -810,7 +878,17 @@ function initParamsMemory() {
     url.searchParams.delete("params_reset");
     window.history.replaceState(window.history.state, "", url);
   } else {
-    restoreParams(panel, readParamsMemory(), url.searchParams.has("collection_name"));
+    const explicitCollections = url.searchParams
+      .getAll("collection_names")
+      .map((value) => String(value).trim())
+      .filter(Boolean);
+    const explicitMode = url.searchParams.get("multi_collection_mode") || "";
+    restoreParams(
+      panel,
+      readParamsMemory(),
+      url.searchParams.has("collection_name") || explicitCollections.length > 0,
+      { collections: explicitCollections, mode: explicitMode },
+    );
   }
 
   panel.addEventListener("input", save);
@@ -939,24 +1017,199 @@ function updateCollectionBanner(select, documentsCount = null) {
   }
 }
 
+function syncPrimaryCollection(select, value) {
+  if (!select || select.value === value) return;
+  select.value = value;
+  // The hidden select is the no-JS fallback and feeds the collection banner;
+  // dispatching "change" also keeps the sidebar memory in sync.
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+function toggleCollectionScopedFilters(isMulti) {
+  const scoped = document.querySelector("[data-coll-scoped-filters]");
+  const hint = document.querySelector("[data-multi-coll-filters-hint]");
+  if (scoped) {
+    scoped.hidden = isMulti;
+    scoped.querySelectorAll("select, input, button").forEach((field) => {
+      field.disabled = isMulti;
+    });
+  }
+  if (hint) hint.hidden = !isMulti;
+}
+
+function updateMultiCollectionBanner() {
+  const banner = document.querySelector("[data-collection-banner]");
+  if (!banner) return;
+  const select = document.querySelector("[data-params] select[name='collection_name']");
+  const checkedBoxes = Array.from(document.querySelectorAll("[data-coll-list] input[name='collection_names']:checked"));
+  const multiModeGroup = document.querySelector("[data-multi-coll-mode-group]");
+  const isMulti = checkedBoxes.length > 1;
+
+  if (multiModeGroup) multiModeGroup.hidden = !isMulti;
+  toggleCollectionScopedFilters(isMulti);
+
+  const metaWrap = banner.querySelector("[data-banner-meta]");
+  const manageBtn = banner.querySelector("[data-banner-manage]");
+  if (metaWrap) metaWrap.hidden = isMulti;
+  if (manageBtn) manageBtn.hidden = isMulti;
+
+  if (isMulti) {
+    banner.classList.remove("is-empty");
+    const nameEl = banner.querySelector("[data-banner-name]");
+    const names = checkedBoxes.map((cb) => cb.dataset.display || cb.value);
+    if (nameEl) {
+      nameEl.textContent = t(
+        "multi_collections_banner",
+        { count: checkedBoxes.length, names: names.join(", ") },
+        `Searched collections (${checkedBoxes.length}): ${names.join(", ")}`
+      );
+      nameEl.removeAttribute("title");
+    }
+    const idEl = banner.querySelector("[data-banner-id]");
+    if (idEl) idEl.hidden = true;
+    const descEl = banner.querySelector("[data-banner-desc]");
+    if (descEl) {
+      descEl.textContent = "";
+      descEl.classList.add("is-muted");
+      descEl.removeAttribute("title");
+    }
+    syncPrimaryCollection(select, checkedBoxes[0].value);
+    return;
+  }
+
+  if (checkedBoxes.length === 1) {
+    syncPrimaryCollection(select, checkedBoxes[0].value);
+    updateCollectionBanner(select);
+    return;
+  }
+
+  syncPrimaryCollection(select, "");
+  banner.classList.add("is-empty");
+  const nameEl = banner.querySelector("[data-banner-name]");
+  const idEl = banner.querySelector("[data-banner-id]");
+  const descEl = banner.querySelector("[data-banner-desc]");
+  if (nameEl) {
+    nameEl.textContent = "";
+    nameEl.removeAttribute("title");
+  }
+  if (idEl) {
+    idEl.textContent = "";
+    idEl.hidden = true;
+  }
+  if (descEl) {
+    descEl.textContent = "";
+    descEl.classList.add("is-muted");
+    descEl.removeAttribute("title");
+  }
+}
+
+function initMultiCollectionSelector() {
+  const picker = document.querySelector("[data-coll-picker]");
+  if (!picker) return;
+
+  const search = picker.querySelector("[data-coll-filter]");
+  const selectAllBtn = picker.querySelector("[data-coll-select-all]");
+  const clearBtn = picker.querySelector("[data-coll-clear]");
+  const status = picker.querySelector("[data-coll-status]");
+
+  const updateCollStatus = () => {
+    const allBoxes = Array.from(picker.querySelectorAll("input[name='collection_names']"));
+    const checked = allBoxes.filter((cb) => cb.checked);
+    const query = search ? search.value.trim() : "";
+    const visible = picker.querySelectorAll(".coll-picker-item:not([hidden])").length;
+    picker.classList.toggle("has-selection", checked.length > 0);
+
+    if (status) {
+      if (!allBoxes.length) {
+        status.textContent = t("picker_empty", {}, "No items.");
+      } else if (query && !visible) {
+        status.textContent = t("picker_nomatch", { query }, `Nothing matches “${query}”.`);
+      } else if (checked.length) {
+        status.textContent = t("picker_selected", { n: checked.length, total: allBoxes.length }, `${checked.length} of ${allBoxes.length} selected`);
+      } else {
+        status.textContent = t("picker_all", { n: allBoxes.length }, `No filter (${allBoxes.length})`);
+      }
+    }
+    updateMultiCollectionBanner();
+  };
+
+  const filter = () => {
+    const words = (search ? search.value : "").toLowerCase().split(/\s+/).filter(Boolean);
+    picker.querySelectorAll(".coll-picker-item").forEach((item) => {
+      const title = (item.dataset.collTitle || "").toLowerCase();
+      const name = (item.dataset.collName || "").toLowerCase();
+      const combined = `${title} ${name}`;
+      item.hidden = !words.every((w) => combined.includes(w));
+    });
+    updateCollStatus();
+  };
+
+  if (search) {
+    search.addEventListener("input", filter);
+    search.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") e.preventDefault();
+      if (e.key === "Escape" && search.value) {
+        e.preventDefault();
+        search.value = "";
+        filter();
+      }
+    });
+  }
+
+  if (selectAllBtn) {
+    selectAllBtn.addEventListener("click", () => {
+      picker.querySelectorAll(".coll-picker-item:not([hidden]) input[name='collection_names']").forEach((cb) => {
+        cb.checked = true;
+      });
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+      updateCollStatus();
+    });
+  }
+
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => {
+      picker.querySelectorAll("input[name='collection_names']").forEach((cb) => {
+        cb.checked = false;
+      });
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+      updateCollStatus();
+    });
+  }
+
+  picker.addEventListener("change", (e) => {
+    if (e.target && e.target.name === "collection_names") {
+      updateCollStatus();
+    }
+  });
+
+  updateCollStatus();
+}
+
 function initCollectionBanner() {
   const banner = document.querySelector("[data-collection-banner]");
   if (!banner) return;
   const select = document.querySelector("[data-params] select[name='collection_name']");
-  // The remembered collection may differ from the one the server rendered
-  updateCollectionBanner(select);
+  const checkedBoxes = Array.from(document.querySelectorAll("[data-coll-list] input[name='collection_names']:checked"));
+  if (checkedBoxes.length > 0) {
+    updateMultiCollectionBanner();
+  } else {
+    updateCollectionBanner(select);
+  }
 
   const change = banner.querySelector("[data-banner-change]");
-  if (change && select) {
+  if (change) {
     change.addEventListener("click", () => {
       const layout = document.querySelector(".search-layout");
       if (layout && layout.classList.contains("is-params-collapsed")) {
         setParamsCollapsed(layout, false, true);
       }
-      const group = select.closest("details");
+      const target = document.querySelector("[data-coll-picker]") || select;
+      const group = target ? target.closest("details") : null;
       if (group) group.open = true;
-      select.scrollIntoView({ behavior: "smooth", block: "center" });
-      select.focus({ preventScroll: true });
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        (target.querySelector("input") || target).focus({ preventScroll: true });
+      }
     });
   }
 }
@@ -2747,6 +3000,33 @@ function initGenerativeAnswer() {
     });
 }
 
+/* The answer card can arrive after /search/generate, so use event delegation
+   instead of binding the footnote badges directly.  Anchors still work when
+   JavaScript is unavailable; the handler only adds smooth scrolling and a
+   short highlight of the target source. */
+function initAnswerFootnotes() {
+  document.addEventListener("click", (event) => {
+    const badge = event.target.closest?.("#generative-answer .answer-fn-badge");
+    if (!badge) return;
+    const card = badge.closest("#generative-answer");
+    const number = badge.dataset.fn;
+    const source = card?.querySelector(
+      `.citation-item[data-source-group="${number}"]`
+    );
+    if (!source) return;
+    event.preventDefault();
+    source.scrollIntoView({ behavior: "smooth", block: "center" });
+    source.classList.add("is-highlighted");
+    window.setTimeout(
+      () => source.classList.remove("is-highlighted"),
+      2000
+    );
+    if (window.history?.replaceState) {
+      window.history.replaceState(null, "", `#citation-${number}`);
+    }
+  });
+}
+
 /* ------------------------------------------------------ search history */
 // Client-side filter of the history panel (the list is short, max. 50).
 function initHistory(root = document) {
@@ -2851,12 +3131,12 @@ function initChatHistory(root = document) {
               resetChatToNew();
             }
             if (remaining === 0) {
-              const collSelect = document.querySelector("select[name='collection_name']");
-              const collName = collSelect ? collSelect.value : "";
-              const collLabel = collSelect && collSelect.selectedOptions[0]
-                ? (collSelect.selectedOptions[0].dataset.displayName || collName)
+              const select = document.querySelector("select[name='collection_name']");
+              const names = selectedCollectionNames();
+              const collLabel = select && select.selectedOptions[0]
+                ? (select.selectedOptions[0].dataset.displayName || select.value)
                 : "";
-              if (collName) refreshChatHistory(collName, collLabel);
+              if (names.length) refreshChatHistory(names, collLabel);
             }
           }
         } catch (err) {
@@ -2884,11 +3164,27 @@ function initChatHistory(root = document) {
   });
 }
 
-async function refreshChatHistory(collectionName, collectionLabel = "") {
+function selectedCollectionNames() {
+  const checkedBoxes = Array.from(
+    document.querySelectorAll("[data-coll-list] input[name='collection_names']:checked")
+  );
+  if (checkedBoxes.length) return checkedBoxes.map((cb) => cb.value);
+  const select = document.querySelector("select[name='collection_name']");
+  const value = (select?.value || "").trim();
+  return value ? [value] : [];
+}
+
+async function refreshChatHistory(collectionNames, collectionLabel = "") {
   const panel = document.querySelector("[data-chat-history]");
   if (!panel) return;
+  const names = Array.isArray(collectionNames)
+    ? collectionNames.filter(Boolean)
+    : String(collectionNames || "").trim() ? [String(collectionNames).trim()] : [];
   const activeChatId = document.getElementById("active_chat_id")?.value || "";
-  const query = new URLSearchParams({ collection_name: collectionName, collection_label: collectionLabel });
+  const query = new URLSearchParams();
+  names.forEach((name) => query.append("collection_names", name));
+  if (names.length === 1) query.set("collection_name", names[0]);
+  if (collectionLabel) query.set("collection_label", collectionLabel);
   if (activeChatId) query.set("active_chat_id", activeChatId);
   try {
     const response = await fetch(`/chat/history?${query}`, {
@@ -3052,8 +3348,11 @@ function renderChatMessage(feed, msg) {
               const pagesLabel = Array.isArray(g.pages) && g.pages.length > 1
                 ? `s. ${g.pages.join(", ")}`
                 : (g.page ? `s. ${g.page}` : "");
-              const basePreviewUrl = collName
-                ? `/collections/documents/preview?collection_name=${encodeURIComponent(collName)}&document_name=${encodeURIComponent(g.name)}`
+              const sourceColl = g.collection_name || collName;
+              const docName = g.original_document_name || g.display_name || g.name;
+              const collBadge = g.collection_display_name || g.collection_name || "";
+              const basePreviewUrl = sourceColl
+                ? `/collections/documents/preview?collection_name=${encodeURIComponent(sourceColl)}&document_name=${encodeURIComponent(docName)}`
                 : "";
               const previewUrl = basePreviewUrl
                 ? `${basePreviewUrl}${g.page ? `#page-${g.page}` : ""}`
@@ -3064,7 +3363,8 @@ function renderChatMessage(feed, msg) {
               <div class="chat-source-item${multi ? " chat-source-item--multi" : ""}" data-source-group="${g.n}" data-active-chunk="0" data-total-chunks="${frags.length}">
                 <div class="chat-source-item__head">
                   <span class="chat-source-item__badge">${g.n}</span>
-                  <strong class="chat-source-item__name">${escapeHtml(g.name)}</strong>
+                  ${collBadge ? `<span class="badge badge--brand badge--sm">${escapeHtml(collBadge)}</span>` : ""}
+                  <strong class="chat-source-item__name">${escapeHtml(docName)}</strong>
                   ${pagesLabel ? `<span class="chat-source-item__page">${escapeHtml(pagesLabel)}</span>` : ""}
                   ${multi ? `
                     <span class="chat-source-item__count">${escapeHtml(t("chat_chunks_count", { n: frags.length }, `${frags.length} fragmentów`))}</span>
@@ -3557,8 +3857,9 @@ function initChat() {
 
           // Refresh history panel
           const collSelect = document.querySelector("select[name='collection_name']");
-          if (collSelect) {
-            refreshChatHistory(collSelect.value, (collSelect.selectedOptions[0]?.textContent || "").trim());
+          const names = selectedCollectionNames();
+          if (collSelect && names.length) {
+            refreshChatHistory(names, (collSelect.selectedOptions[0]?.textContent || collSelect.value).trim());
           }
         } else {
           renderChatMessage(feed, {
@@ -3596,6 +3897,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initSliders();
   initParamsPanel();
   initParamsCollapse();
+  initMultiCollectionSelector();
   initCollectionBanner();
   initCollectionFilter();
   initCollectionIndexing();
@@ -3614,6 +3916,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initHitsToggles();
   initHighlights();
   initCopyButtons();
+  initAnswerFootnotes();
   initGenerativeAnswer();
   initHistory();
   initChat();
@@ -3651,7 +3954,7 @@ document.addEventListener("change", async (event) => {
     resetChatToNew();
   }
   refreshHistory(select.value, (select.selectedOptions[0]?.textContent || "").trim());
-  refreshChatHistory(select.value, (select.selectedOptions[0]?.textContent || "").trim());
+  refreshChatHistory(selectedCollectionNames(), (select.selectedOptions[0]?.textContent || "").trim());
   updateCollectionBanner(select);
   const targets = {
     categories: scope.querySelector("select[name='categories']"),

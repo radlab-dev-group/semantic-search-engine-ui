@@ -42,6 +42,7 @@ from starlette.responses import (
 from core import constants, i18n
 from core.answers import (
     build_answer,
+    build_cited_answer,
     extract_results,
     extract_state_results,
     render_plain,
@@ -157,6 +158,20 @@ def render_page(
     context.setdefault("js_i18n", {"lang": t.lang, "texts": t.section("js")})
     context.setdefault("username", get_username(request))
     context.setdefault("is_logged_in", get_token(request) is not None)
+    # Only the search and chat consoles can ask several collections at once;
+    # other pages keep the traditional single-collection controls.
+    if name in ("search.html", "chat.html"):
+        context.setdefault("allow_multi_collection", True)
+        context.setdefault("multi_collection_mode", "global_limit")
+        selected = context.get("selected_collections")
+        if selected is None:
+            primary = context.get("selected_collection") or ""
+            selected = [primary] if primary else []
+            context["selected_collections"] = selected
+        context.setdefault(
+            "selected_collection_labels",
+            collection_labels(context.get("collections", []), selected),
+        )
     return templates.TemplateResponse(
         request, name, context, status_code=status_code
     )
@@ -212,6 +227,32 @@ def as_int(value) -> int | None:
         return int(float(text))
     except ValueError:
         return None
+
+
+def clean_collection_names(raw, fallback: str | None = None) -> list[str]:
+    """Normalise a ``collection_names`` form / JSON value to a unique list."""
+    if raw is None and fallback:
+        raw = [fallback]
+    elif raw is None:
+        raw = []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            values: list[object] = []
+        else:
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError):
+                parsed = text
+            values = parsed if isinstance(parsed, list) else [parsed]
+    elif isinstance(raw, (list, tuple)):
+        values = list(raw)
+    else:
+        values = []
+    names = [str(value).strip() for value in values if str(value).strip()]
+    if not names and fallback:
+        names = [str(fallback).strip()]
+    return list(dict.fromkeys(names))
 
 
 def parse_chunking(value) -> dict | None:
@@ -910,6 +951,32 @@ def parse_min_similarity(raw) -> float:
     return round(min(1.0, max(0.0, value)), 2)
 
 
+#: Filter names bound to the documents/categories of one collection.  They
+#: must not be sent to a multi-collection search: the same names rarely exist
+#: in the other collections and would suppress their results.
+MULTI_COLLECTION_SCOPED_FILTERS = (
+    "categories",
+    "documents",
+    "documents_names",
+    "relative_paths",
+    "relative_path_contains",
+    "metadata_filters",
+    "metadata_filter_groups",
+    "templates",
+    "only_template_documents",
+)
+MULTI_COLLECTION_MODES = ("per_collection", "global_limit")
+
+
+def collection_labels(rows, names) -> list[str]:
+    """Display names of the selected collections, falling back to their ids."""
+    by_name = {}
+    for row in rows or []:
+        if isinstance(row, dict) and row.get("name"):
+            by_name[str(row["name"])] = str(row.get("display_name") or row["name"])
+    return [by_name.get(str(name), str(name)) for name in names or []]
+
+
 def parse_search_form(form: FormData) -> dict:
     """Build (search_options, answer_options, run_models_options) from the HTML
     form."""
@@ -1014,7 +1081,10 @@ def _frame(data, sort_by: str, index_label: str = "id") -> list:
         df = df.reset_index()
     if sort_by in df.columns:
         df = df.sort_values(sort_by, ascending=False)
-    return df.to_dict(orient="records")
+    # A column present in only some rows becomes NaN in pandas.  In a template
+    # ``nan`` is truthy and would be rendered as a literal "nan" badge, so
+    # missing provenance fields are returned as None instead.
+    return df.astype(object).where(pd.notnull(df), None).to_dict(orient="records")
 
 
 def prepare_stats_dataframe(stats) -> list:
@@ -1158,14 +1228,31 @@ def chat_history_row(entry: dict) -> dict | None:
         "title": title,
         "created_on": format_created_on_time(created_raw),
         "collection_name": entry.get("collection_name") or entry.get("collection"),
+        "collection_names": entry.get("collection_names") or [],
+        "multi_collection_mode": entry.get("multi_collection_mode"),
         "messages_count": len(history_msgs),
         "chat_history": history_msgs,
         "sort_key": (str(last_raw or created_raw or ""), str(chat_id).zfill(12)),
     }
 
 
+def _chat_matches_collections(row: dict, collection_names: list[str]) -> bool:
+    if not collection_names:
+        return True
+    selected = {str(name) for name in collection_names}
+    primary = row.get("collection_name")
+    if primary in selected:
+        return True
+    saved = row.get("collection_names")
+    if isinstance(saved, list):
+        return any(str(name) in selected for name in saved)
+    return False
+
+
 def fetch_chat_history(
-    token: str, collection_name: str | None = None
+    token: str,
+    collection_name: str | None = None,
+    collection_names: list[str] | None = None,
 ) -> list | None:
     """Chats of the user; ``None`` when unavailable."""
     try:
@@ -1178,12 +1265,11 @@ def fetch_chat_history(
     body = response.get("body") if isinstance(response.get("body"), dict) else {}
     raw_history = body.get("history") or body.get("chats") or []
     rows = [row for row in map(chat_history_row, raw_history) if row]
-    if collection_name:
-        rows = [
-            row
-            for row in rows
-            if row.get("collection_name") in (None, "", collection_name)
-        ]
+    selected_names = [str(name) for name in (collection_names or []) if str(name)]
+    if collection_name and not selected_names:
+        selected_names = [str(collection_name)]
+    if selected_names:
+        rows = [row for row in rows if _chat_matches_collections(row, selected_names)]
     # newest first: ISO timestamps sort lexicographically, ids break ties
     rows.sort(key=lambda row: row["sort_key"], reverse=True)
     return rows[:HISTORY_LIMIT]
@@ -2090,19 +2176,53 @@ def search_page(request: Request):
         # "Clear" empties the question and the instruction, other options stay
         params.values.pop("prompt", None)
         set_state(request, **{LAST_SEARCH_PARAMS: params.values or None})
-    collection_name = request.query_params.get("collection_name") or params.value(
-        "collection_name", ""
+
+    query_coll = request.query_params.get("collection_name")
+    explicit_colls = [
+        str(value).strip()
+        for value in request.query_params.getlist("collection_names")
+        if str(value).strip()
+    ]
+    remembered_colls = params.values.get("collection_names") or []
+    if explicit_colls:
+        selected_collections = explicit_colls
+    elif query_coll:
+        selected_collections = [query_coll]
+    else:
+        selected_collections = [
+            str(c).strip() for c in remembered_colls if str(c).strip()
+        ]
+        if not selected_collections:
+            legacy = params.value("collection_name", "")
+            selected_collections = [legacy] if legacy else []
+    # A repeated checkbox or a stale session must never search a collection
+    # twice; the first selection is also the collection of the query banner.
+    selected_collections = list(dict.fromkeys(selected_collections))
+    collection_name = selected_collections[0] if selected_collections else ""
+
+    multi_collection_mode = (
+        request.query_params.get("multi_collection_mode")
+        or params.value("multi_collection_mode", "global_limit")
     )
+    if multi_collection_mode not in MULTI_COLLECTION_MODES:
+        multi_collection_mode = "global_limit"
+
     token = get_token(request)
     data = fetch_page_context(token, collection_name)
     if "error" in data:
         return render_api_error(request, data["error"])
     t = translator(request)
+    selected_collection_labels = collection_labels(
+        data.get("collections", []), selected_collections
+    )
     delete_status = request.query_params.get("history_delete")
     return render_page(
         request,
         "search.html",
         selected_collection=collection_name,
+        selected_collections=selected_collections,
+        selected_collection_labels=selected_collection_labels,
+        multi_collection_mode=multi_collection_mode,
         prompt=params.value("prompt", ""),
         search_params=params.for_collection(collection_name),
         history=fetch_search_history(token, collection_name),
@@ -2124,9 +2244,12 @@ def search_params_reset(request: Request):
         return redirect
     set_state(request, **{LAST_SEARCH_PARAMS: None})
     collection_name = request.query_params.get("collection_name", "")
+    next_url = str(request.query_params.get("next") or "/search")
+    if not (next_url == "/search" or next_url == "/chat"):
+        next_url = "/search"
     query = {"collection_name": collection_name} if collection_name else {}
     query["params_reset"] = "1"
-    return RedirectResponse(url="/search?" + urlencode(query), status_code=303)
+    return RedirectResponse(url=next_url + "?" + urlencode(query), status_code=303)
 
 
 class SearchParams:
@@ -2183,8 +2306,21 @@ def get_search_params(request: Request) -> SearchParams:
     return SearchParams(get_state(request).get(LAST_SEARCH_PARAMS))
 
 
-def remember_search_params(request: Request, form: FormData) -> SearchParams:
+def remember_search_params(
+    request: Request, form: FormData, overrides: dict | None = None
+) -> SearchParams:
+    """Remember the sidebar of the last search, with server-side corrections.
+
+    ``overrides`` holds the normalized collection selection / mode: a legacy
+    POST with only ``collection_name`` must still restore one checked box on
+    the next visit to ``/search``.
+    """
     params = SearchParams.from_form(form)
+    for key, value in (overrides or {}).items():
+        if isinstance(value, (list, tuple)):
+            params.values[key] = [str(item) for item in value]
+        elif value is not None:
+            params.values[key] = [str(value)]
     set_state(request, **{LAST_SEARCH_PARAMS: params.values})
     return params
 
@@ -2197,7 +2333,24 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
 
     token = get_token(request)
     t = translator(request)
-    collection_name = form.get("collection_name", "")
+    raw_coll_names = form.getlist("collection_names")
+    collection_names = [
+        str(c).strip() for c in raw_coll_names if str(c).strip()
+    ]
+    collection_name = str(form.get("collection_name", "") or "").strip()
+    if not collection_names and collection_name:
+        collection_names = [collection_name]
+    collection_names = list(dict.fromkeys(collection_names))
+    # The checkboxes are authoritative; the hidden native <select> exists only
+    # for clients without JavaScript and for the legacy single-collection API.
+    collection_name = collection_names[0] if collection_names else ""
+
+    multi_collection_mode = str(
+        form.get("multi_collection_mode", "global_limit") or "global_limit"
+    )
+    if multi_collection_mode not in MULTI_COLLECTION_MODES:
+        multi_collection_mode = "global_limit"
+
     question = form.get("question", "")
     prompt = form.get("prompt", "")
 
@@ -2205,8 +2358,27 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
     search_options = options["search_options"]
     answer_options = options["answer_options"]
     run_models_options = options["run_models_options"]
+    is_multi = len(collection_names) > 1
+    if is_multi:
+        search_options["multi_collection_mode"] = multi_collection_mode
+        # Filters of the primary collection must not filter the other ones.
+        search_payload_options = {
+            key: value
+            for key, value in search_options.items()
+            if key not in MULTI_COLLECTION_SCOPED_FILTERS
+        }
+    else:
+        search_payload_options = dict(search_options)
     # The sidebar keeps the chosen options instead of the defaults
-    search_params = remember_search_params(request, form)
+    search_params = remember_search_params(
+        request,
+        form,
+        overrides={
+            "collection_names": collection_names,
+            "collection_name": collection_name,
+            "multi_collection_mode": multi_collection_mode,
+        },
+    )
 
     def page(**kwargs):
         data = fetch_page_context(token, collection_name)
@@ -2216,6 +2388,11 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
             request,
             "search.html",
             selected_collection=collection_name,
+            selected_collections=collection_names,
+            selected_collection_labels=collection_labels(
+                data.get("collections", []), collection_names
+            ),
+            multi_collection_mode=multi_collection_mode,
             question=question,
             prompt=prompt,
             search_params=search_params,
@@ -2224,14 +2401,20 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
             **{**data, **kwargs},
         )
 
+    if not collection_names:
+        return page(error=t("search.error_no_collection"))
+
     if not question or not len(question.strip()):
         return page(error=t("search.error_empty_question"))
 
     results = sse_api_engine.search_answer_with_options(
         token=token,
-        collection_name=collection_name,
+        collection_name=(
+            collection_names if len(collection_names) > 1 else collection_name
+        ),
         question=question,
-        options=search_options,
+        options=search_payload_options,
+        multi_collection_mode=multi_collection_mode,
     )
     if results.get("status") is False:
         return render_api_error(request, results)
@@ -2357,8 +2540,14 @@ def search_generate(request: Request, form: FormData = Depends(parsed_form)):
 
     qa_gen_results = result.get("body") or {}
     set_state(request, **{LAST_QUERY_RESPONSE_ID: qa_gen_results.get("response_id")})
+    built_answer = build_cited_answer(
+        qa_gen_results.get("answer") or "",
+        qa_gen_results.get("citations") or [],
+    )
     return fragment(
         qa_gen_results=qa_gen_results,
+        answer_body_html=built_answer["html"],
+        answer_sources=built_answer["sources"],
         qa_gen_results_time=format_generation_time(
             qa_gen_results.get("generation_time")
         ),
@@ -2522,30 +2711,68 @@ def chat_page(request: Request):
         return redirect
 
     params = get_search_params(request)
-    collection_name = (
+    query_coll = (
         request.query_params.get("collection_name")
         or request.query_params.get("collection")
-        or params.value("collection_name", "")
     )
-    token = get_token(request)
-    data = fetch_page_context(token, collection_name)
-    if "error" in data:
-        return render_api_error(request, data["error"])
+    explicit_colls = [
+        str(value).strip()
+        for value in request.query_params.getlist("collection_names")
+        if str(value).strip()
+    ]
+    remembered_colls = params.values.get("collection_names") or []
+    remembered_primary = params.value("collection_name", "")
 
+    token = get_token(request)
     active_chat_id_raw = request.query_params.get("chat_id")
     active_chat_id = as_int(active_chat_id_raw)
     active_chat_title = None
     active_chat_messages = []
+    chat_obj = fetch_chat_by_id(token, active_chat_id) if active_chat_id else None
 
-    if active_chat_id:
-        chat_obj = fetch_chat_by_id(token, active_chat_id)
-        if chat_obj:
-            active_chat_title = chat_obj["title"]
-            active_chat_messages = format_chat_history_messages(
-                chat_obj.get("chat_history", [])
-            )
+    if explicit_colls:
+        selected_collections = explicit_colls
+    elif query_coll:
+        selected_collections = [query_coll]
+    elif chat_obj and chat_obj.get("collection_names"):
+        selected_collections = list(chat_obj["collection_names"])
+    elif chat_obj and chat_obj.get("collection_name"):
+        selected_collections = [str(chat_obj["collection_name"])]
+    else:
+        selected_collections = [
+            str(c).strip() for c in remembered_colls if str(c).strip()
+        ]
+        if not selected_collections and remembered_primary:
+            selected_collections = [remembered_primary]
+    selected_collections = list(dict.fromkeys(selected_collections))
+    collection_name = selected_collections[0] if selected_collections else ""
 
-    chat_history = fetch_chat_history(token, collection_name)
+    multi_collection_mode = (
+        request.query_params.get("multi_collection_mode")
+        or params.value(
+            "multi_collection_mode",
+            (chat_obj or {}).get("multi_collection_mode") or "global_limit",
+        )
+    )
+    if multi_collection_mode not in MULTI_COLLECTION_MODES:
+        multi_collection_mode = "global_limit"
+
+    data = fetch_page_context(token, collection_name)
+    if "error" in data:
+        return render_api_error(request, data["error"])
+    selected_collection_labels = collection_labels(
+        data.get("collections", []), selected_collections
+    )
+
+    if chat_obj:
+        active_chat_title = chat_obj["title"]
+        active_chat_messages = format_chat_history_messages(
+            chat_obj.get("chat_history", [])
+        )
+
+    chat_history = fetch_chat_history(
+        token, collection_name, collection_names=selected_collections
+    )
 
     sample_questions = [
         "Jakie są najważniejsze informacje w tej kolekcji?",
@@ -2557,6 +2784,9 @@ def chat_page(request: Request):
         request,
         "chat.html",
         selected_collection=collection_name,
+        selected_collections=selected_collections,
+        selected_collection_labels=selected_collection_labels,
+        multi_collection_mode=multi_collection_mode,
         search_params=params.for_collection(collection_name),
         chat_history=chat_history,
         active_chat_id=active_chat_id,
@@ -2588,7 +2818,23 @@ def chat_history_panel(
 
     token = get_token(request)
     collection_name = str(collection_name or "").strip()
-    history = fetch_chat_history(token, collection_name)
+    collection_names = [
+        str(value).strip()
+        for value in request.query_params.getlist("collection_names")
+        if str(value).strip()
+    ]
+    if not collection_names and collection_name:
+        collection_names = [collection_name]
+    if not collection_name and collection_names:
+        collection_name = collection_names[0]
+    if not collection_label:
+        if len(collection_names) > 1:
+            collection_label = ", ".join(collection_names)
+        else:
+            collection_label = collection_name
+    history = fetch_chat_history(
+        token, collection_name, collection_names=collection_names
+    )
     t = translator(request)
     return templates.TemplateResponse(
         request,
@@ -2598,6 +2844,7 @@ def chat_history_panel(
             "lang": t.lang,
             "chat_history": history,
             "selected_collection": collection_name,
+            "selected_collections": collection_names,
             "selected_collection_label": collection_label or collection_name,
             "chat_history_open": bool(history),
             "active_chat_id": as_int(active_chat_id),
@@ -2649,21 +2896,59 @@ async def chat_ask(request: Request):
             body_json.get("active_chat_id") or body_json.get("chat_id")
         )
         collection_name = str(body_json.get("collection_name") or "").strip()
+        collection_names = clean_collection_names(
+            body_json.get("collection_names"), collection_name
+        )
         prompt = str(body_json.get("prompt") or "").strip()
         search_options = body_json.get("search_options") or {}
         answer_options = (
             body_json.get("options") or body_json.get("answer_options") or {}
+        )
+        multi_collection_mode = str(
+            body_json.get("multi_collection_mode")
+            or (search_options or {}).get("multi_collection_mode")
+            or "global_limit"
         )
     else:
         form = await request.form()
         question = str(form.get("question") or "").strip()
         active_chat_id = as_int(form.get("active_chat_id") or form.get("chat_id"))
         collection_name = str(form.get("collection_name") or "").strip()
+        collection_names = clean_collection_names(
+            form.getlist("collection_names"), collection_name
+        )
         prompt = str(form.get("prompt") or "").strip()
         options = parse_search_form(form)
         search_options = options["search_options"]
         answer_options = options["answer_options"]
-        remember_search_params(request, form)
+        multi_collection_mode = str(
+            form.get("multi_collection_mode", "global_limit") or "global_limit"
+        )
+        if multi_collection_mode not in MULTI_COLLECTION_MODES:
+            multi_collection_mode = "global_limit"
+        remember_search_params(
+            request,
+            form,
+            overrides={
+                "collection_names": collection_names,
+                "collection_name": collection_names[0] if collection_names else "",
+                "multi_collection_mode": multi_collection_mode,
+            },
+        )
+    search_options = dict(search_options or {})
+    if not collection_names:
+        collection_names = clean_collection_names(
+            search_options.get("collection_names"), ""
+        )
+    if multi_collection_mode not in MULTI_COLLECTION_MODES:
+        multi_collection_mode = "global_limit"
+    collection_name = collection_names[0] if collection_names else collection_name
+    is_multi = len(collection_names) > 1
+    if is_multi:
+        search_options["multi_collection_mode"] = multi_collection_mode
+        search_options["collection_names"] = collection_names
+    elif collection_names and search_options.get("collection_names") is None:
+        search_options["collection_names"] = collection_names
 
     if not question:
         return JSONResponse(
@@ -2680,14 +2965,28 @@ async def chat_ask(request: Request):
     answer_options.setdefault("use_qa_generative", True)
     answer_options.setdefault("use_rag_supervisor", True)
     answer_options.setdefault("user_msg_is_rag_question", True)
-    answer_options.setdefault("use_doc_names_in_response", True)
+    if is_multi:
+        # Multi-collection chat answers use the numbered source list below the
+        # message; document names inline would duplicate those sources.
+        answer_options["use_doc_names_in_response"] = False
+    else:
+        answer_options.setdefault("use_doc_names_in_response", True)
 
-    # Ensure citation instruction in system prompt like in ui_lite
-    citation_instruction = (
-        "After each sentence based on the documents, give the full name of the document "
-        "the information comes from in square brackets, e.g. [Annual report 2025.pdf]. "
-        "Cite only documents from the context. Do not give page numbers."
-    )
+    if is_multi:
+        citation_instruction = (
+            "The context for this answer comes from several collections. After "
+            "each sentence based on the source fragments, cite only the used "
+            "source numbers in square brackets, e.g. [1] or [1][2]. Do not "
+            "write collection or document names in the answer; the source "
+            "list below the answer shows them."
+        )
+    else:
+        # Ensure citation instruction in system prompt like in ui_lite
+        citation_instruction = (
+            "After each sentence based on the documents, give the full name of the document "
+            "the information comes from in square brackets, e.g. [Annual report 2025.pdf]. "
+            "Cite only documents from the context. Do not give page numbers."
+        )
     if prompt:
         system_prompt = f"{prompt}\n\n{citation_instruction}"
     else:
@@ -2698,23 +2997,27 @@ async def chat_ask(request: Request):
         colls = data.get("collections", [])
         if colls:
             collection_name = colls[0]["name"]
+    if collection_name and not collection_names:
+        collection_names = [collection_name]
+        search_options["collection_names"] = collection_names
 
     chat_id = active_chat_id
     if chat_id:
         chat_obj = fetch_chat_by_id(token, chat_id)
-        if (
-            chat_obj
-            and chat_obj.get("collection_name")
-            and collection_name
-            and chat_obj.get("collection_name") != collection_name
-        ):
-            chat_id = None
+        if chat_obj:
+            saved_names = clean_collection_names(chat_obj.get("collection_names"), "")
+            if not saved_names and chat_obj.get("collection_name"):
+                saved_names = [str(chat_obj["collection_name"])]
+            if collection_names and saved_names != collection_names:
+                chat_id = None
 
     if not chat_id:
         try:
             new_chat_res = sse_api_engine.new_chat(
                 token=token,
                 collection_name=collection_name,
+                collection_names=collection_names,
+                multi_collection_mode=multi_collection_mode if is_multi else None,
                 options=answer_options,
                 search_options=search_options,
                 lang=get_language(request),
@@ -2758,6 +3061,8 @@ async def chat_ask(request: Request):
             search_options=search_options,
             system_prompt=system_prompt,
             collection_name=collection_name if collection_name else None,
+            collection_names=collection_names,
+            multi_collection_mode=multi_collection_mode if is_multi else None,
             lang=get_language(request),
         )
     except Exception as exc:
