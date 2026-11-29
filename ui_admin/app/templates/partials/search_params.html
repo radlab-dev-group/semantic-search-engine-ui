@@ -16,6 +16,12 @@
   of the fields and the open/closed state of the groups ([data-group],
   [data-remember]) are restored on the next visit, even without a search.
   "Restore defaults" clears both the server copy and the browser copy.
+
+  A collection may keep its own settings (collection_settings, see
+  core/collection_settings.py): the remembered panel is shown again only for
+  the collections it was chosen for; another collection shows its saved
+  settings (the defaults for the rest, a merge for several collections), and
+  the "save" button of the panel stores the panel in the chosen collections.
 #}
 {%- set sp = search_params if search_params is defined and search_params else none -%}
 {#- The multi-collection picker is used by the search and chat consoles; other
@@ -97,6 +103,30 @@
       </button>
     </div>
   </div>
+
+  {#- Settings saved on the collection (engine: POST set_collection_options).
+      app.js (initCollectionSettings) loads them into the panel whenever
+      another collection is chosen, tells whether the panel differs from them
+      and saves the panel with the button - for several collections the same
+      settings go to each of them, their filters stay. It needs JavaScript,
+      so the bar stays hidden without it. collection_settings is None for an
+      engine which keeps no settings on its collections. -#}
+  {%- if collection_settings is defined and collection_settings %}
+  <div class="params-settings" data-settings-bar hidden>
+    <p class="params-settings__status" data-settings-status role="status" aria-live="polite"></p>
+    <button type="button"
+            class="btn btn--ghost btn--sm params-settings__save"
+            data-settings-save
+            data-confirm-title="{{ t('params.settings_confirm_title') }}"
+            data-confirm-ok="{{ t('params.settings_confirm_ok') }}"
+            data-confirm-icon="save"
+            title="{{ t('params.settings_save_title') }}">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h11l3 3v13H5z"/><path d="M8 4v5h7V4"/><path d="M8 20v-6h8v6"/></svg>
+      <span data-settings-save-label>{{ t('params.settings_save') }}</span>
+    </button>
+    <script type="application/json" id="collection-settings-data">{{ collection_settings | tojson }}</script>
+  </div>
+  {%- endif %}
 
   {#- 1. Collection and number of results ------------------------------ -#}
   <details class="pgroup" open data-group="collection">
@@ -306,6 +336,8 @@
         <p class="muted" data-picker-hint>{{ t('params.documents_hint') }}</p>
       </div>
       <p class="muted multi-coll-hint" data-multi-coll-filters-hint{% if not is_multi %} hidden{% endif %}>{{ t('params.filters_multi_hint') }}</p>
+      {#- The filters each selected collection saved (app.js, initCollectionSettings) -#}
+      <ul class="multi-coll-scope" data-multi-coll-scope hidden></ul>
     </div>
   </details>
 </div>

@@ -56,6 +56,17 @@ file keeps working.
   - Hybrid search (RRF) combining vector search and full-text keyword retrieval.
   - Result reranking with dedicated reranker models.
   - Generative QA: asynchronous answer generation based on retrieved passages, with multi-star rating and user feedback.
+  - **Settings saved on a collection**: the *Save in collection* button of the parameters
+    panel stores the panel as the settings of the chosen collection (`POST
+    api/set_collection_options` of the engine): number of results, hybrid search, reranking,
+    the similarity cutoff, the answer model with its sampling parameters and - for one
+    collection - its category and document filters. Choosing another collection loads its
+    saved settings (the defaults for what it did not save); several collections show their
+    merge, in which the larger value wins (the smaller similarity cutoff), while every
+    collection keeps its own filters. A bar above the panel tells whose settings are shown and
+    whether they were changed since; saving in several collections asks for a confirmation,
+    and only the owner of a collection can change its settings. An engine without collection
+    settings keeps the previous panel.
   - Search history per collection with pre-filled filters and parameters; every entry
     shows when the search was made (`created_on` of the engine, `YYYY-MM-DD HH:MM`;
     an engine without the field shows no date).

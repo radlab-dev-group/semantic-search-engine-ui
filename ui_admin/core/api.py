@@ -242,6 +242,11 @@ class SemanticSearchEngineAPI(BaseApiInterface):
             self.delete_chat = api_config.semantic_search_engine_endpoints.get(
                 "delete_chat", "api/delete_chat"
             )
+            self.set_collection_options = (
+                api_config.semantic_search_engine_endpoints.get(
+                    "set_collection_options", "api/set_collection_options"
+                )
+            )
 
     def __init__(self, config_path: str = "configs/ui-configuration.json"):
         self._api_config = ApiConfiguration(config_path=config_path)
@@ -573,6 +578,33 @@ class SemanticSearchEngineAPI(BaseApiInterface):
             token=token,
             api_call_url=self._api_host,
             api_function=self._engine_ep.delete_documents,
+            params=None,
+            json_data=payload,
+        )
+        return response
+
+    def set_collection_options(
+        self,
+        token: str,
+        collection_name: str,
+        search_options: dict | None = None,
+        generation_options: dict | None = None,
+    ):
+        """Save the search / RAG settings of a collection.
+
+        The engine changes exactly the keys it gets; a key sent as ``None``
+        (``null``) is removed, so the collection falls back to the default
+        for it.  Only the owner of the collection may change it.
+        """
+        payload: dict = {"collection_name": collection_name}
+        if search_options:
+            payload["search_options"] = dict(search_options)
+        if generation_options:
+            payload["generation_options"] = dict(generation_options)
+        response = self.general_call_post(
+            token=token,
+            api_call_url=self._api_host,
+            api_function=self._engine_ep.set_collection_options,
             params=None,
             json_data=payload,
         )

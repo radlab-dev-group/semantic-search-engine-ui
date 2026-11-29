@@ -46,6 +46,7 @@ Konfiguracja hostów/endpointów backendu znajduje się w pliku `configs/ui-conf
 | `GET /collections/indexing-status` | **Baza wiedzy → Indeksacja**: JSON z postępem indeksacji (`api/indexing_status`) — liczniki najnowszego zadania kolekcji (albo zadania o danym `job_id`), dokumenty z ich statusami i ile dokumentów wciąż czeka; czyta go panel postępu i `app.js` |
 | `GET/POST /search`, `POST /search/generate`, `POST /search/rate` | **Wyszukiwanie**: wyszukiwanie semantyczne/hybrydowe, odpowiedź generatywna (doczytywana asynchronicznie po wynikach) oraz ocenianie (gwiazdki i komentarz) |
 | `core/api.py` | Klient REST API backendu SSE |
+| `core/collection_settings.py` | Ustawienia kolekcji ↔ panel parametrów: mapowanie profili silnika na pola panelu, scalanie dla kilku kolekcji, walidacja zapisu |
 | `core/state_store.py` | Pamięciowy magazyn stanu sesji użytkownika |
 | `core/constants.py` | Stałe, wartości domyślne formularzy i limitów |
 | `server.py` | Główna aplikacja FastAPI: routing, obsługa sesji, walidacja i przygotowanie danych |
@@ -68,8 +69,37 @@ Konfiguracja hostów/endpointów backendu znajduje się w pliku `configs/ui-conf
   `GET /search/history?collection_name=…` (JSON z fragmentem HTML). Szczegóły
   wpisu pobiera `GET api/get_search_history?query_response_id=…`. Gdy plik
   konfiguracyjny nie zawiera tych endpointów, używane są domyślne ścieżki.
-- `GET /search/params/reset?collection_name=…` — przywraca domyślne parametry
-  wyszukiwania. Opcje z panelu bocznego (liczba wyników, modele, opcje
+- `POST /collections/settings` — zapisuje panel parametrów jako **ustawienia
+  wybranej kolekcji** (silnik: `POST api/set_collection_options`, ścieżka do
+  nadpisania kluczem `set_collection_options` w pliku konfiguracyjnym). Przycisk
+  „Zapisz w kolekcji” nad grupami panelu (`app.js` → `initCollectionSettings`)
+  wysyła formularz panelu i dostaje JSON: zapisane kolekcje, te, których nie udało
+  się zapisać (kolekcję może zmieniać tylko jej właściciel), oraz nowy panel każdej
+  zapisanej kolekcji. Zapisywane są: liczba wyników, wyszukiwanie hybrydowe,
+  reranking, próg podobieństwa, model odpowiedzi z parametrami próbkowania
+  (`max_new_tokens` tylko, gdy jest przypięty — odpięcie usuwa zapisaną wartość
+  przez `null`) i — dla jednej kolekcji — filtry kategorii i dokumentów. Przy kilku
+  kolekcjach te same ustawienia trafiają do każdej z nich (po potwierdzeniu), a ich
+  filtry zostają bez zmian. Wartości poza zakresem akceptowanym przez silnik
+  (np. `top_p` = 0) są odrzucane z nazwą pola, zanim cokolwiek zostanie zapisane.
+- **Ustawienia przy przełączaniu kolekcji** (`core/collection_settings.py`): strona
+  niesie panel każdej kolekcji (`<script id="collection-settings-data">`, zbudowany z
+  `metadata_json` z `GET api/collections`). Wybranie innej kolekcji wczytuje jej
+  zapisane ustawienia (dla tego, czego nie zapisała — wartości domyślne), a kilka
+  kolekcji pokazuje ich scalenie jak w silniku: większy limit wyników, mniejszy próg
+  podobieństwa, przełącznik włączony w którejkolwiek kolekcji, reszta z pierwszej
+  kolekcji listy; filtry jednej kolekcji nie są scalane, a lista pod podpowiedzią
+  filtrów pokazuje, które kolekcje mają własne. Pasek nad panelem mówi, czyje
+  ustawienia są widoczne i czy panel różni się od nich („Niezapisane zmiany”).
+  Zapamiętany panel (sesja i `localStorage`) wraca tylko dla tych samych kolekcji,
+  dla których go wybrano; przełączniki niebędące ustawieniami kolekcji (odpowiedź
+  generatywna/ekstrakcyjna, nadzorcy, tryb wielu kolekcji) zostają bez zmian.
+  Kolekcja podana w adresie (`?collection_name=` z karty kolekcji) jest całym
+  wyborem, a po wybraniu innej w panelu znika z adresu, więc odświeżenie strony
+  zachowuje to, co pokazuje panel. Silnik bez ustawień kolekcji (bez
+  `default_search_options` w `GET api/collections`) zachowuje dotychczasowy panel.
+- `GET /search/params/reset?collection_name=…` — przywraca zapisane ustawienia
+  kolekcji (a gdy ich nie ma — domyślne parametry wyszukiwania). Opcje z panelu bocznego (liczba wyników, modele, opcje
   generowania, filtry, prompt) są zapamiętywane w stanie sesji przy każdym
   `POST /search` i wypełniają formularz po wyszukiwaniu, po ocenie odpowiedzi
   i przy kolejnym wejściu na `/search`. Niezależnie od tego przeglądarka
@@ -421,6 +451,7 @@ fastapi_ui/
 │   └── ui-configuration.json
 ├── core/
 │   ├── api.py             # klient REST API SSE
+│   ├── collection_settings.py # ustawienia kolekcji <-> panel parametrów
 │   ├── constants.py
 │   ├── i18n.py            # tłumaczenia interfejsu (pl / en), wybór języka
 │   ├── markdown.py        # renderowanie Markdown z podświetlaniem i tabelami

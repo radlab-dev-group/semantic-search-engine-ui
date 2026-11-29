@@ -39,7 +39,7 @@ from starlette.responses import (
     RedirectResponse,
 )
 
-from core import constants, i18n
+from core import collection_settings, constants, i18n
 from core.answers import (
     build_answer,
     build_cited_answer,
@@ -539,6 +539,26 @@ def collection_row(entry) -> dict | None:
         **collection_chunking(entry.get("metadata_json")),
         # vector models: embedder and reranker assigned to the collection
         **collection_models(entry),
+        # search / RAG settings saved on the collection (set_collection_options)
+        **collection_profiles(entry),
+    }
+
+
+def collection_profiles(entry: dict) -> dict:
+    """The settings a collection saved, as ``GET collections`` reports them.
+
+    ``metadata_json`` holds only what was saved; the complete
+    ``default_search_options`` / ``default_generation_options`` of the entry
+    are filled with the defaults of the engine, so they are only the sign
+    that the engine keeps settings on its collections at all.
+    """
+    search, generation = collection_settings.saved_profiles(entry.get("metadata_json"))
+    return {
+        "search_profile": search,
+        "generation_profile": generation,
+        "profiles_supported": (
+            "default_search_options" in entry or "default_generation_options" in entry
+        ),
     }
 
 
@@ -927,10 +947,16 @@ def fetch_page_context(token: str, collection_name: str = "") -> dict:
     # Rows with the full (display) name; the internal name is the value sent
     collections = data["collections"]
     selected = next((c for c in collections if c["name"] == collection_name), None)
+    generative_models = fetch_generative_models(token)
     context = {
         "collections": collections,
         "selected_collection_label": selected["display_name"] if selected else "",
-        "generative_models": fetch_generative_models(token),
+        "generative_models": generative_models,
+        # The panel of every collection, loaded by app.js when another
+        # collection is chosen (None: an engine without collection settings)
+        "collection_settings": collection_settings.settings_data(
+            collections, generative_models
+        ),
     }
     context.update(fetch_collection_filters(token, collection_name))
     return context
@@ -2224,7 +2250,9 @@ def search_page(request: Request):
         selected_collection_labels=selected_collection_labels,
         multi_collection_mode=multi_collection_mode,
         prompt=params.value("prompt", ""),
-        search_params=params.for_collection(collection_name),
+        search_params=panel_search_params(
+            params, selected_collections, data.get("collection_settings")
+        ),
         history=fetch_search_history(token, collection_name),
         success=t("history.deleted") if delete_status == "success" else None,
         error=t("history.delete_failed") if delete_status == "error" else None,
@@ -2300,6 +2328,58 @@ class SearchParams:
                 if key not in self.COLLECTION_FIELDS
             }
         )
+
+    def selection(self) -> list[str]:
+        """The collections these options were chosen for."""
+        names = [
+            text.strip()
+            for text in self.values.get("collection_names", [])
+            if text.strip()
+        ]
+        if not names:
+            primary = self.value("collection_name", "")
+            names = [primary] if primary else []
+        return list(dict.fromkeys(names))
+
+
+#: Switches of the panel which are not settings of a collection, with their
+#: template defaults that are on (the others default to off): kept when the
+#: panel is filled with the settings of a collection.
+UI_SWITCH_DEFAULTS = {"use_rag_supervisor": ["on"]}
+
+
+def panel_search_params(
+    params: SearchParams, selection: list[str], settings: dict | None
+) -> SearchParams:
+    """The parameters panel shown for the selected collections.
+
+    The panel remembered from the last search (or the last saving) is shown
+    again when it was chosen for the same collections.  Another selection
+    shows the settings of its collections instead - what they saved, the
+    defaults for the rest, merged for several collections - while the
+    switches which are not settings of a collection (generative answer on or
+    off, ...) stay as they were.  An engine without collection settings
+    (``settings`` is ``None``) keeps the old behaviour.
+    """
+    primary = selection[0] if selection else ""
+    if not settings:
+        return params.for_collection(primary)
+    if params and set(params.selection()) == set(selection):
+        return params
+    if params:
+        values = {
+            key: list(texts)
+            for key, texts in params.values.items()
+            if key not in collection_settings.FIELDS
+        }
+    else:
+        values = {key: list(texts) for key, texts in UI_SWITCH_DEFAULTS.items()}
+    values.update(
+        collection_settings.form_values(
+            collection_settings.expected_fields(settings, selection)
+        )
+    )
+    return SearchParams(values)
 
 
 def get_search_params(request: Request) -> SearchParams:
@@ -2686,7 +2766,11 @@ def search_history_entry(request: Request, query_response_id: int):
         selected_collection=collection_name,
         question=str(entry.get("query") or entry.get("query_str") or ""),
         prompt=answer.get("query_instruction_prompt") or params.value("prompt", ""),
-        search_params=params.for_collection(collection_name),
+        search_params=panel_search_params(
+            params,
+            [collection_name] if collection_name else [],
+            data.get("collection_settings"),
+        ),
         history=fetch_search_history(token, collection_name),
         history_current=query_response_id,
         history_view=True,
@@ -2787,7 +2871,9 @@ def chat_page(request: Request):
         selected_collections=selected_collections,
         selected_collection_labels=selected_collection_labels,
         multi_collection_mode=multi_collection_mode,
-        search_params=params.for_collection(collection_name),
+        search_params=panel_search_params(
+            params, selected_collections, data.get("collection_settings")
+        ),
         chat_history=chat_history,
         active_chat_id=active_chat_id,
         active_chat_title=active_chat_title,
@@ -3212,6 +3298,200 @@ def api_options(request: Request, collection_name: str = ""):
 
     filters = fetch_collection_filters(get_token(request), collection_name)
     return JSONResponse({"status": True, "body": filters})
+
+
+def engine_error_codes(result) -> set[str]:
+    """The ``error_code`` of every error of an answer of the engine."""
+    errors = result.get("errors") if isinstance(result, dict) else None
+    return {
+        str(error.get("error_code") or error.get("code") or "").strip()
+        for error in (errors if isinstance(errors, list) else [])
+        if isinstance(error, dict)
+    } - {""}
+
+
+def engine_error_text(result, fallback: str) -> str:
+    """The messages of an error answer of the engine, in one line.
+
+    The engine answers ``{"errors": [{"error_code": ..., "message": ...}]}``;
+    ``code`` / ``msg`` are accepted too.
+    """
+    texts = []
+    if isinstance(result, dict):
+        errors = result.get("errors")
+        for error in errors if isinstance(errors, list) else []:
+            if isinstance(error, dict):
+                message = str(error.get("message") or error.get("msg") or "").strip()
+                code = str(error.get("error_code") or error.get("code") or "").strip()
+                text = f"{message} ({code})" if message and code else message or code
+            else:
+                text = str(error).strip()
+            if text:
+                texts.append(text)
+        if not texts and result.get("detail"):
+            texts.append(str(result["detail"]).strip())
+    return "; ".join(dict.fromkeys(texts)) or fallback
+
+
+#: ``set_collection_options`` answers a collection the user may read but does
+#: not own - only its owner may change its settings - with the "collection
+#: not found" error of the engine (000002___chat).
+COLLECTION_NOT_OWNED_CODES = {"000002___chat", "COLLECTION_NOT_FOUND"}
+
+
+@app.post("/collections/settings", include_in_schema=False)
+def collection_settings_submit(request: Request, form: FormData = Depends(parsed_form)):
+    """Save the parameters panel as the settings of the chosen collection(s).
+
+    ``app.js`` posts the form of the panel and gets JSON back: the collections
+    which were saved, the ones which failed (e.g. a collection of the
+    organisation - only its owner may change it) and the new panel of every
+    saved collection, so switching between collections loads the saved
+    values at once.  Several collections get the same settings except their
+    category and document filters, which belong to one collection and stay
+    as they are.
+    """
+    if require_login(request) is not None:
+        return JSONResponse({"status": False, "login": True}, status_code=401)
+    token = get_token(request)
+    t = translator(request)
+    names = clean_collection_names(
+        form.getlist("collection_names"),
+        str(form.get("collection_name") or "").strip(),
+    )
+    if not names:
+        return JSONResponse(
+            {"status": False, "error": t("params.settings_error_no_collection")},
+            status_code=400,
+        )
+
+    listed = fetch_collection_rows(token)
+    if "error" in listed:
+        return JSONResponse(
+            {
+                "status": False,
+                "error": engine_error_text(
+                    listed["error"], t("params.settings_failed")
+                ),
+            },
+            status_code=502,
+        )
+    rows = {row["name"]: row for row in listed["collections"]}
+    unknown = [name for name in names if name not in rows]
+    if unknown:
+        return JSONResponse(
+            {
+                "status": False,
+                "error": t("params.settings_error_unknown", names=", ".join(unknown)),
+            },
+            status_code=400,
+        )
+
+    # The filters of one collection are saved only for one collection
+    include_scope = len(names) == 1
+    _, _, problems = collection_settings.profile_from_form(form, include_scope)
+    if problems:
+        return JSONResponse(
+            {
+                "status": False,
+                "error": "; ".join(
+                    t(
+                        "params.settings_error_range",
+                        field=problem["field"],
+                        value=problem["value"],
+                        range=problem["range"],
+                    )
+                    for problem in problems
+                ),
+                "problems": problems,
+            },
+            status_code=400,
+        )
+
+    saved, failed = [], []
+    for name in names:
+        row = rows[name]
+        search, generation, _ = collection_settings.profile_from_form(
+            form, include_scope, saved_generation=row.get("generation_profile")
+        )
+        try:
+            result = sse_api_engine.set_collection_options(
+                token=token,
+                collection_name=name,
+                search_options=search,
+                generation_options=generation,
+            )
+        except Exception as exc:  # noqa: BLE001 - e.g. an engine without the endpoint
+            logger.exception("Cannot save the settings of the collection %s", name)
+            result = {"status": False, "errors": [{"msg": str(exc)}]}
+        if isinstance(result, dict) and result.get("status"):
+            saved.append(name)
+        else:
+            # The collection is on the list of the user, so "not found" means
+            # it belongs to someone else (e.g. to the organisation)
+            not_owned = bool(engine_error_codes(result) & COLLECTION_NOT_OWNED_CODES)
+            failed.append(
+                {
+                    "name": name,
+                    "label": row["display_name"],
+                    "error": (
+                        t("params.settings_error_not_owner")
+                        if not_owned
+                        else engine_error_text(result, t("params.settings_failed"))
+                    ),
+                }
+            )
+
+    collections = {}
+    if saved:
+        # The panel stays as it was saved on the next visit as well
+        remember_search_params(
+            request,
+            form,
+            overrides={"collection_names": names, "collection_name": names[0]},
+        )
+        # Read the collections back: the new panel of every saved collection
+        refreshed = fetch_collection_rows(token)
+        data = (
+            collection_settings.settings_data(
+                refreshed["collections"], fetch_generative_models(token)
+            )
+            if "error" not in refreshed
+            else None
+        )
+        if data:
+            collections = {
+                name: data["collections"][name]
+                for name in saved
+                if name in data["collections"]
+            }
+
+    failures = "; ".join(f"{item['label']}: {item['error']}" for item in failed)
+    if not failed:
+        message = (
+            t("params.settings_saved_one", name=rows[saved[0]]["display_name"])
+            if len(saved) == 1
+            else t("params.settings_saved_many", n=len(saved))
+        )
+    elif saved:
+        message = t(
+            "params.settings_saved_partial",
+            ok=len(saved),
+            n=len(names),
+            failed=failures,
+        )
+    else:
+        message = t("params.settings_failed_detail", failed=failures)
+    return JSONResponse(
+        {
+            "status": not failed,
+            "message": message,
+            "saved": saved,
+            "failed": failed,
+            "collections": collections,
+        },
+        status_code=200 if saved else 502,
+    )
 
 
 @app.get("/collections/indexing-status", include_in_schema=False)

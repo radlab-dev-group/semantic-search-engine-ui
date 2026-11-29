@@ -848,9 +848,25 @@ function restoreParams(panel, memory, collectionFromUrl, explicit = {}) {
     }
   };
 
+  // 1. Which collections are searched: the address first, then the memory
+  const SELECTION_FIELDS = ["collection_names", "multi_collection_mode"];
+  paramsFields(panel).forEach((field) => {
+    if (SELECTION_FIELDS.includes(field.name)) applyField(field);
+  });
+
+  // 2. The settings of a collection (initCollectionSettings) come back only
+  // for the collections they were chosen for. Another selection keeps what
+  // the server rendered: the settings saved in its collections.
+  const settings = collectionSettingsData();
+  const settingsFields = new Set(settings ? settings.fields : []);
+  const sameSelection = sameCollectionNames(
+    rememberedSelection(fields),
+    selectedCollectionNames()
+  );
   const filtersBelongHere = Boolean(collection) && fields.collection_name === collection.value;
   paramsFields(panel).forEach((field) => {
-    if (field.name === "collection_name") return;
+    if (field.name === "collection_name" || SELECTION_FIELDS.includes(field.name)) return;
+    if (!sameSelection && settingsFields.has(field.name)) return;
     if (!COLLECTION_FIELDS.includes(field.name)) {
       applyField(field);
     } else if (switched) {
@@ -863,6 +879,22 @@ function restoreParams(panel, memory, collectionFromUrl, explicit = {}) {
 
   // Loads the filters and the history of the remembered collection
   if (switched) collection.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+// The collections a remembered panel was chosen for.
+function rememberedSelection(fields) {
+  const names = Array.isArray(fields.collection_names)
+    ? fields.collection_names.map(String).map((name) => name.trim()).filter(Boolean)
+    : [];
+  if (names.length) return names;
+  const primary = typeof fields.collection_name === "string" ? fields.collection_name.trim() : "";
+  return primary ? [primary] : [];
+}
+
+function sameCollectionNames(left, right) {
+  const a = new Set(left);
+  const b = new Set(right);
+  return a.size === b.size && Array.from(a).every((name) => b.has(name));
 }
 
 function initParamsMemory() {
@@ -882,6 +914,12 @@ function initParamsMemory() {
       .getAll("collection_names")
       .map((value) => String(value).trim())
       .filter(Boolean);
+    // One collection in the address ("Search" on a collection card) is the
+    // whole selection as well: the remembered checkboxes must not add others.
+    const addressCollection = (url.searchParams.get("collection_name") || "").trim();
+    if (!explicitCollections.length && addressCollection) {
+      explicitCollections.push(addressCollection);
+    }
     const explicitMode = url.searchParams.get("multi_collection_mode") || "";
     restoreParams(
       panel,
@@ -892,9 +930,26 @@ function initParamsMemory() {
   }
 
   panel.addEventListener("input", save);
-  panel.addEventListener("change", save);
+  panel.addEventListener("change", () => {
+    forgetAddressSelection();
+    save();
+  });
   paramsGroups(panel).forEach((group) => group.addEventListener("toggle", save));
   save();
+}
+
+// The collection named in the address wins over the remembered selection on
+// load. Once another selection is picked in the panel the address no longer
+// describes the page, so it is dropped: a reload keeps what the panel shows.
+function forgetAddressSelection() {
+  const url = new URL(window.location.href);
+  const named = url.searchParams.getAll("collection_names").map((name) => name.trim()).filter(Boolean);
+  const single = (url.searchParams.get("collection_name") || "").trim();
+  const address = named.length ? named : single ? [single] : [];
+  if (!address.length || sameCollectionNames(address, selectedCollectionNames())) return;
+  url.searchParams.delete("collection_names");
+  url.searchParams.delete("collection_name");
+  window.history.replaceState(window.history.state, "", url);
 }
 
 function initParamsPanel() {
@@ -941,6 +996,400 @@ function initParamsCollapse() {
       setParamsCollapsed(layout, next, true);
     });
   });
+}
+
+/* ----------------------------------------- settings saved on a collection */
+// A collection may keep its own search / RAG settings in the engine
+// (POST set_collection_options). The page carries the panel of every
+// collection (#collection-settings-data, built by core/collection_settings.py):
+// when another collection is chosen its settings are loaded into the panel -
+// the defaults for what it did not save; for several collections their merge,
+// in which the larger value wins as in the engine, while the category and
+// document filters of a collection are never merged. The bar above the groups
+// tells whose settings the panel shows and whether they were changed since;
+// its button saves the panel in the chosen collection(s) through
+// POST /collections/settings.
+let collectionSettingsCache;
+
+function collectionSettingsData() {
+  if (collectionSettingsCache !== undefined) return collectionSettingsCache;
+  collectionSettingsCache = null;
+  const node = document.getElementById("collection-settings-data");
+  if (!node) return null;
+  try {
+    const data = JSON.parse(node.textContent || "null");
+    if (data && typeof data === "object" && data.collections && Array.isArray(data.fields)) {
+      collectionSettingsCache = data;
+    }
+  } catch (error) {
+    collectionSettingsCache = null;
+  }
+  return collectionSettingsCache;
+}
+
+function settingsNumber(value) {
+  if (value === null || value === undefined || typeof value === "boolean") return null;
+  const text = String(value).trim();
+  if (!text) return null;
+  const number = Number(text);
+  return Number.isFinite(number) ? number : null;
+}
+
+// What the panel shows for the chosen collections (expected_fields in
+// core/collection_settings.py): one collection - its settings; several - the
+// larger limit, the smaller similarity cutoff, a switch any of them turns on,
+// the rest from the first collection, and no filters.
+function expectedCollectionSettings(data, names) {
+  const known = names.map((name) => data.collections[name]).filter(Boolean);
+  const source = known.length ? known[0].fields || {} : data.defaults || {};
+  const fields = {};
+  Object.entries(source).forEach(([key, value]) => {
+    fields[key] = Array.isArray(value) ? value.slice() : value;
+  });
+  if (known.length < 2) return fields;
+  Object.entries(data.merge || {}).forEach(([field, rule]) => {
+    const values = known.map((entry) => (entry.fields || {})[field]);
+    if (rule === "or") {
+      fields[field] = values.some(Boolean);
+      return;
+    }
+    const numbers = values.map(settingsNumber).filter((number) => number !== null);
+    if (!numbers.length) return;
+    const merged = rule === "max" ? Math.max(...numbers) : Math.min(...numbers);
+    fields[field] = String(Number(merged.toFixed(4)));
+  });
+  (data.scoped || []).forEach((field) => {
+    fields[field] = [];
+  });
+  return fields;
+}
+
+function panelSettingFields(panel, name) {
+  return Array.from(panel.querySelectorAll(`[name="${name}"]`)).filter(
+    (field) => field.type !== "hidden"
+  );
+}
+
+function panelSettingValue(panel, name) {
+  const field = panelSettingFields(panel, name)[0];
+  if (!field) return undefined;
+  if (field.type === "checkbox") return field.checked;
+  if (field.multiple) return Array.from(field.selectedOptions, (option) => option.value);
+  return field.value;
+}
+
+function sameSettingValue(data, field, current, expected) {
+  // A field the page does not render cannot differ
+  if (current === undefined || expected === undefined) return true;
+  if (Array.isArray(current) || Array.isArray(expected)) {
+    const left = (Array.isArray(current) ? current : []).map(String).sort();
+    const right = (Array.isArray(expected) ? expected : []).map(String).sort();
+    return left.length === right.length && left.every((value, index) => value === right[index]);
+  }
+  if (typeof current === "boolean" || typeof expected === "boolean") {
+    return Boolean(current) === Boolean(expected);
+  }
+  if ((data.numeric || []).includes(field)) {
+    const left = settingsNumber(current);
+    const right = settingsNumber(expected);
+    if (left === null || right === null) return left === right;
+    return Math.abs(left - right) < 1e-6;
+  }
+  return String(current) === String(expected);
+}
+
+function selectSettingOptions(select, values) {
+  const wanted = new Set((Array.isArray(values) ? values : []).map(String));
+  Array.from(select.options).forEach((option) => {
+    option.selected = wanted.has(option.value);
+  });
+}
+
+// Puts settings into the panel and lets the rest of the page follow: slider
+// outputs, the blocks shown by a switch, the group summaries and the memory
+// of the panel in the browser.
+function applyCollectionSettings(panel, data, fields, { skipScoped = false } = {}) {
+  const scoped = new Set(data.scoped || []);
+  const toggled = [];
+  data.fields.forEach((name) => {
+    if (!(name in fields)) return;
+    const value = fields[name];
+    panelSettingFields(panel, name).forEach((field) => {
+      if (field.type === "checkbox") {
+        const next = Boolean(value);
+        if (field.checked !== next) {
+          field.checked = next;
+          toggled.push(field);
+        }
+      } else if (field.multiple) {
+        if (skipScoped && scoped.has(name)) return;
+        selectSettingOptions(field, value);
+        field.dispatchEvent(new Event("picker:refresh"));
+      } else if (field.tagName === "SELECT") {
+        const wanted = String(value ?? "");
+        if (Array.from(field.options).some((option) => option.value === wanted)) {
+          field.value = wanted;
+        } else if (field.options.length) {
+          // e.g. a model which is no longer served: the first one, as a
+          // panel without settings shows it
+          field.selectedIndex = 0;
+        }
+      } else {
+        field.value = String(value ?? "");
+        if (field.type === "range") field.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+  });
+  toggled.forEach((field) => field.dispatchEvent(new Event("change", { bubbles: true })));
+  panel.dispatchEvent(new Event("input", { bubbles: true }));
+  panel.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+const SETTINGS_NOTICE_MS = 6000;
+
+function initCollectionSettings() {
+  const data = collectionSettingsData();
+  const panel = document.querySelector("[data-params]");
+  const bar = panel ? panel.querySelector("[data-settings-bar]") : null;
+  if (!data || !panel || !bar) return;
+  const button = bar.querySelector("[data-settings-save]");
+  const buttonLabel = bar.querySelector("[data-settings-save-label]");
+  const status = bar.querySelector("[data-settings-status]");
+  const scopeList = panel.querySelector("[data-multi-coll-scope]");
+  const scoped = data.scoped || [];
+  if (!button || !status) return;
+  bar.hidden = false;
+
+  const initial = selectedCollectionNames();
+  let lastKey = initial.join("\n");
+  let lastPrimary = initial[0] || "";
+  // Filters of a newly chosen collection wait for its options (fillSelect)
+  let pendingScoped = null;
+  // The answer of the last saving, shown until the panel changes
+  let notice = null;
+  let noticeTimer = null;
+  let saving = false;
+  let scheduled = false;
+
+  const labelOf = (name) => (data.collections[name] && data.collections[name].label) || name;
+  const isSaved = (name) => Boolean(data.collections[name] && data.collections[name].saved);
+
+  const setNotice = (value) => {
+    notice = value;
+    clearTimeout(noticeTimer);
+    if (value && value.kind === "saved") {
+      noticeTimer = setTimeout(() => {
+        notice = null;
+        render();
+      }, SETTINGS_NOTICE_MS);
+    }
+  };
+
+  const differs = (expected, multi) =>
+    data.fields.some((field) => {
+      if (scoped.includes(field) && (multi || pendingScoped)) return false;
+      // The number of tokens matters only when it is pinned
+      if (
+        field === "max_new_tokens"
+        && !expected.set_max_new_tokens
+        && !panelSettingValue(panel, "set_max_new_tokens")
+      ) {
+        return false;
+      }
+      return !sameSettingValue(data, field, panelSettingValue(panel, field), expected[field]);
+    });
+
+  // Several collections: the filters each of them saved, which it keeps
+  const renderScope = (names) => {
+    if (!scopeList) return;
+    const items = names.length > 1
+      ? names
+        .map((name) => {
+          const fields = (data.collections[name] || {}).fields || {};
+          const parts = [];
+          const categories = (fields.categories || []).length;
+          const documents = (fields.documents || []).length;
+          if (categories) parts.push(t("sum_categories", { n: categories }, "{n} categories"));
+          if (documents) parts.push(t("sum_documents", { n: documents }, "{n} documents"));
+          return parts.length ? `${labelOf(name)}: ${parts.join(", ")}` : "";
+        })
+        .filter(Boolean)
+      : [];
+    scopeList.replaceChildren(
+      ...items.map((text) => {
+        const item = document.createElement("li");
+        item.textContent = text;
+        return item;
+      })
+    );
+    scopeList.hidden = items.length === 0;
+  };
+
+  const render = () => {
+    const names = selectedCollectionNames();
+    const multi = names.length > 1;
+    const expected = expectedCollectionSettings(data, names);
+    const dirty = names.length > 0 && !saving && !notice && differs(expected, multi);
+
+    let text;
+    let kind = "";
+    if (saving) {
+      text = t("settings_saving", {}, "Saving…");
+      kind = "busy";
+    } else if (notice) {
+      ({ text, kind } = notice);
+    } else if (!names.length) {
+      text = t("settings_none", {}, "Choose a collection to save its settings.");
+    } else if (multi) {
+      const saved = names.filter(isSaved).length;
+      text = t(
+        "settings_merged",
+        { n: names.length, saved },
+        "Settings of {n} collections merged ({saved} with saved settings): where they differ, the larger value wins."
+      );
+      kind = saved ? "saved" : "";
+    } else if (isSaved(names[0])) {
+      text = t("settings_saved_in", { name: labelOf(names[0]) }, "Settings saved in “{name}”.");
+      kind = "saved";
+    } else {
+      text = t(
+        "settings_defaults_in",
+        { name: labelOf(names[0]) },
+        "“{name}” has no saved settings: the defaults are shown."
+      );
+    }
+    if (dirty) text = `${text} ${t("settings_dirty", {}, "Unsaved changes.")}`;
+    status.textContent = text;
+    bar.classList.toggle("is-saved", kind === "saved" && !dirty);
+    bar.classList.toggle("is-dirty", dirty);
+    bar.classList.toggle("is-error", kind === "error");
+    bar.classList.toggle("is-busy", saving);
+    button.disabled = saving || names.length === 0;
+    if (buttonLabel) {
+      buttonLabel.textContent = multi
+        ? t("settings_save_multi", { n: names.length }, "Save in {n} collections")
+        : t("settings_save", {}, "Save in collection");
+    }
+    // Several collections get the same settings: the dialog asks first
+    if (multi) {
+      button.dataset.confirm = t(
+        "settings_confirm_multi",
+        { n: names.length },
+        "The settings of the panel will replace the saved settings of {n} collections. The category and document filters of each collection stay as they are."
+      );
+      button.dataset.confirmItems = names.map(labelOf).join(", ");
+    } else {
+      delete button.dataset.confirm;
+      delete button.dataset.confirmItems;
+    }
+    renderScope(names);
+  };
+
+  const onSelectionChange = () => {
+    scheduled = false;
+    const names = selectedCollectionNames();
+    const key = names.join("\n");
+    if (key !== lastKey) {
+      const primary = names[0] || "";
+      // A new primary collection loads its filter options (fillSelect)
+      const waitForOptions = names.length === 1 && primary !== lastPrimary;
+      lastKey = key;
+      lastPrimary = primary;
+      setNotice(null);
+      const fields = expectedCollectionSettings(data, names);
+      pendingScoped = waitForOptions
+        ? {
+          collection: primary,
+          values: Object.fromEntries(scoped.map((field) => [field, fields[field] || []])),
+        }
+        : null;
+      applyCollectionSettings(panel, data, fields, { skipScoped: waitForOptions });
+    }
+    render();
+  };
+
+  scoped.forEach((name) => {
+    panelSettingFields(panel, name).forEach((select) => {
+      select.addEventListener("picker:refresh", () => {
+        if (!pendingScoped || !(name in pendingScoped.values)) return;
+        if (pendingScoped.collection !== (selectedCollectionNames()[0] || "")) {
+          pendingScoped = null;
+          return;
+        }
+        const values = pendingScoped.values[name];
+        delete pendingScoped.values[name];
+        if (!Object.keys(pendingScoped.values).length) pendingScoped = null;
+        selectSettingOptions(select, values);
+        select.dispatchEvent(new Event("picker:refresh"));
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    });
+  });
+
+  panel.addEventListener("change", () => {
+    if (notice && notice.kind !== "busy") setNotice(null);
+    if (scheduled) return;
+    // After the other listeners: the picker syncs the primary collection
+    scheduled = true;
+    setTimeout(onSelectionChange, 0);
+  });
+  panel.addEventListener("input", () => {
+    if (notice) setNotice(null);
+    render();
+  });
+
+  const save = async () => {
+    if (saving) return;
+    const names = selectedCollectionNames();
+    if (!names.length) return;
+    const form = button.form || panel.closest("form");
+    const body = form ? new FormData(form) : new FormData();
+    body.delete("collection_names");
+    names.forEach((name) => body.append("collection_names", name));
+    body.set("collection_name", names[0]);
+    saving = true;
+    setNotice(null);
+    render();
+    try {
+      const response = await fetch("/collections/settings", {
+        method: "POST",
+        body,
+        headers: { Accept: "application/json" },
+        credentials: "same-origin",
+      });
+      if (response.status === 401) {
+        window.location.href = "/login";
+        return;
+      }
+      const payload = await response.json().catch(() => ({}));
+      Object.entries(payload.collections || {}).forEach(([name, entry]) => {
+        if (entry && typeof entry === "object" && entry.fields) data.collections[name] = entry;
+      });
+      const ok = response.ok && payload.status === true;
+      setNotice({
+        text:
+          payload.message
+          || payload.error
+          || (ok ? t("settings_saved", {}, "Saved.") : t("settings_failed", {}, "Could not save the settings.")),
+        kind: ok ? "saved" : "error",
+      });
+    } catch (error) {
+      console.error("Cannot save the settings of the collection", error);
+      setNotice({ text: t("settings_failed", {}, "Could not save the settings."), kind: "error" });
+    } finally {
+      saving = false;
+      render();
+    }
+  };
+
+  button.addEventListener("click", () => {
+    // Several collections: the confirmation dialog answers with "confirmed"
+    if (button.dataset.confirm) return;
+    save();
+  });
+  button.addEventListener("confirmed", save);
+
+  render();
 }
 
 /* -------------------------------------------- query console: collection */
@@ -1870,6 +2319,8 @@ function initConfirmDialogs() {
     iconHtml: icon ? icon.innerHTML : "",
   };
   const resetIconSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>';
+  const saveIconSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h11l3 3v13H5z"/><path d="M8 4v5h7V4"/><path d="M8 20v-6h8v6"/></svg>';
+  const confirmIcons = { reset: resetIconSvg, save: saveIconSvg };
   const canShowModal = typeof dialog.showModal === "function";
 
   const resetDialogVisuals = () => {
@@ -1911,7 +2362,7 @@ function initConfirmDialogs() {
     message.textContent = text;
     if (warning) warning.classList.toggle("hidden", !showWarning);
     if (icon) {
-      icon.innerHTML = iconType === "reset" ? resetIconSvg : defaults.iconHtml;
+      icon.innerHTML = confirmIcons[iconType] || defaults.iconHtml;
     }
 
     list.replaceChildren(...items.slice(0, 8).map((item) => {
@@ -1985,7 +2436,7 @@ function initConfirmDialogs() {
     message.textContent = question;
     if (warning) warning.classList.toggle("hidden", !showWarning);
     if (icon) {
-      icon.innerHTML = iconType === "reset" ? resetIconSvg : defaults.iconHtml;
+      icon.innerHTML = confirmIcons[iconType] || defaults.iconHtml;
     }
 
     list.replaceChildren(...items.slice(0, 8).map((item) => {
@@ -3899,6 +4350,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initParamsCollapse();
   initMultiCollectionSelector();
   initCollectionBanner();
+  initCollectionSettings();
   initCollectionFilter();
   initCollectionIndexing();
   initDropzone();
@@ -3961,11 +4413,14 @@ document.addEventListener("change", async (event) => {
     documents: scope.querySelector("select[name='documents']"),
   };
 
+  const requested = select.value;
   try {
-    const response = await fetch(`/api/options?collection_name=${encodeURIComponent(select.value)}`);
+    const response = await fetch(`/api/options?collection_name=${encodeURIComponent(requested)}`);
     if (!response.ok) return;
     const payload = await response.json();
     if (!payload.status) return;
+    // Another collection was chosen meanwhile: its own answer fills the filters
+    if (select.value !== requested) return;
 
     Object.entries(targets).forEach(([key, element]) => {
       const values = payload.body[key] || [];

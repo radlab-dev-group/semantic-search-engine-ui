@@ -896,6 +896,112 @@ svg {
   background: rgb(124 108 255 / 10%);
 }
 
+/* Settings saved on the collection: whose settings the panel shows, whether
+   they changed since, and the button which saves them (initCollectionSettings) */
+.params-settings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  transition: border-color 0.15s var(--ease), background 0.15s var(--ease);
+}
+
+.params-settings[hidden] {
+  display: none;
+}
+
+.params-settings__status {
+  flex: 1 1 12rem;
+  min-width: 0;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+.params-settings__status::before {
+  content: "";
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  margin-right: 0.45rem;
+  border-radius: 50%;
+  background: var(--text-faint);
+  vertical-align: 0.05em;
+}
+
+.params-settings.is-saved .params-settings__status::before {
+  background: var(--success-border);
+}
+
+.params-settings.is-dirty {
+  border-color: var(--warning-border);
+}
+
+.params-settings.is-dirty .params-settings__status {
+  color: var(--warning-fg);
+}
+
+.params-settings.is-dirty .params-settings__status::before {
+  background: var(--warning-border);
+}
+
+.params-settings.is-error {
+  border-color: var(--error-border);
+  background: var(--error-bg);
+}
+
+.params-settings.is-error .params-settings__status {
+  color: var(--error-fg);
+}
+
+.params-settings.is-error .params-settings__status::before {
+  background: var(--error-border);
+}
+
+.params-settings.is-busy .params-settings__status::before {
+  background: var(--brand-500);
+}
+
+.params-settings__save {
+  flex: 0 0 auto;
+}
+
+.params-settings__save svg {
+  width: 16px;
+  height: 16px;
+}
+
+.params-settings.is-dirty .params-settings__save {
+  border-color: var(--brand-400);
+  color: var(--text);
+}
+
+.params-settings__save:disabled {
+  cursor: not-allowed;
+}
+
+.params-settings.is-busy .params-settings__save:disabled {
+  cursor: progress;
+}
+
+/* Several collections: the filters each of them saved and keeps */
+.multi-coll-scope {
+  margin: var(--space-1) 0 0;
+  padding-left: 1.1rem;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+
+.multi-coll-scope[hidden] {
+  display: none;
+}
+
 /* Collapsed sidebar rail & toggle in collection banner */
 .params-rail {
   display: none;

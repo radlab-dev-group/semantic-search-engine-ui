@@ -407,7 +407,23 @@ COLLECTIONS = [
         "created_on": "2026-10-20T08:45:00+02:00",
         "document_count": 12,
         "active_document_count": 12,
-        "metadata_json": None,
+        # settings saved with set_collection_options (see COLLECTION_PROFILES)
+        "metadata_json": {
+            "default_search_options": {
+                "max_results": 15,
+                "hybrid_search": False,
+                "rerank_results": True,
+                "min_similarity": 0.35,
+                "categories": ["b"],
+            },
+            "default_generation_options": {
+                "generative_model": "qwen-7b",
+                "temperature": 0.2,
+                "top_p": 0.9,
+                "max_new_tokens": 512,
+                "percentage_rank_mass": 60,
+            },
+        },
     },
     {
         "id": 8,
@@ -432,6 +448,101 @@ COLLECTIONS = [
         "metadata_json": None,
     },
 ]
+
+# Settings of a collection (POST set_collection_options). GET collections of
+# the engine (0.1.9+) completes what a collection saved in metadata_json with
+# the defaults of the engine (GLOBAL_DEFAULT_*_OPTIONS of semantic-search-engine).
+ENGINE_SEARCH_DEFAULTS = {
+    "max_results": 40,
+    "hybrid_search": True,
+    "rerank_results": False,
+    "rerank_max_results": 80,
+    "dense_weight": 0.6,
+    "lexical_weight": 0.4,
+    "rrf_k": 60,
+    "min_similarity": None,
+    "max_chunks_per_document": 2,
+}
+ENGINE_GENERATION_DEFAULTS = {
+    "generative_model": "",
+    "temperature": 0.7,
+    "repetition_penalty": 1.2,
+    "top_p": 0.99,
+    "top_k": 50,
+    "typical_p": 1.0,
+    "max_new_tokens": 1024,
+    "percentage_rank_mass": 40,
+    "system_prompt": None,
+    "answer_language": "pl",
+    "translate_answer": False,
+}
+COLLECTION_PROFILES = {
+    "search": ("default_search_options", ENGINE_SEARCH_DEFAULTS),
+    "generation": ("default_generation_options", ENGINE_GENERATION_DEFAULTS),
+}
+# False = an engine before set_collection_options: GET collections without
+# the profiles (the UI must keep its old panel then)
+PROFILES_SUPPORTED = [True]
+# Collections the user may read but not change (only the owner may)
+SETTINGS_REFUSED = {"user_live"}
+
+
+def _listed_collection(entry):
+    if not PROFILES_SUPPORTED[0]:
+        return entry
+    listed = dict(entry)
+    metadata = entry.get("metadata_json") or {}
+    for key, defaults in COLLECTION_PROFILES.values():
+        listed[key] = {**defaults, **(metadata.get(key) or {})}
+    return listed
+
+
+def _save_collection_options(body):
+    name = body.get("collection_name")
+    collection = next((c for c in COLLECTIONS if c["name"] == name), None)
+    # The errors of the engine: {"error_code", "message"}; a collection the
+    # user does not own is "not found" for set_collection_options
+    if collection is None or name in SETTINGS_REFUSED:
+        return {
+            "status": False,
+            "errors": [
+                {
+                    "error_code": "000002___chat",
+                    "message": "Given collection does not exist!",
+                }
+            ],
+        }
+    generation = body.get("generation_options") or {}
+    top_p = generation.get("top_p")
+    if top_p is not None and not 0.0 < float(top_p) <= 1.0:
+        return {
+            "status": False,
+            "errors": [{"error_code": "000001_GENERAL", "message": "Invalid params"}],
+        }
+    metadata = dict(collection.get("metadata_json") or {})
+    for section in ("search", "generation"):
+        key = COLLECTION_PROFILES[section][0]
+        sent = body.get(f"{section}_options")
+        if not isinstance(sent, dict):
+            continue
+        profile = dict(metadata.get(key) or {})
+        for option, value in sent.items():
+            # null removes a saved value: the default decides again
+            if value is None:
+                profile.pop(option, None)
+            else:
+                profile[option] = value
+        metadata[key] = profile
+    collection["metadata_json"] = metadata
+    listed = _listed_collection(collection)
+    return _ok(
+        {
+            "collection_name": name,
+            "default_search_options": listed.get("default_search_options"),
+            "default_generation_options": listed.get("default_generation_options"),
+        }
+    )
+
 
 # GET filter_options: what the engine uses for an undeclared collection
 CHUNKING_DEFAULTS = {"max_tokens_in_chunk": 500, "number_of_overlap_tokens": 0}
@@ -909,7 +1020,9 @@ class MockHandler(BaseHTTPRequestHandler):
                 }
             )
         if ep == "collections":
-            return self._send(_ok({"collections": COLLECTIONS}))
+            return self._send(
+                _ok({"collections": [_listed_collection(c) for c in COLLECTIONS]})
+            )
         if ep == "generative_models":
             return self._send(
                 _ok({"llama-8b": {"ctx": 4096}, "qwen-7b": {"ctx": 8192}})
@@ -1234,6 +1347,8 @@ class MockHandler(BaseHTTPRequestHandler):
                     }
                 )
             )
+        if ep == "set_collection_options":
+            return self._send(_save_collection_options(body))
         if ep == "set_documents_use_in_search":
             names = body.get("documents[]") or []
             found = [name for name in names if name in DOCUMENTS_IN_SEARCH]
