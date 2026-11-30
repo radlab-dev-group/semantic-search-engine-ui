@@ -54,10 +54,13 @@ Konfiguracja hostów/endpointów backendu znajduje się w pliku `configs/ui-conf
 
 ### Dodatkowe endpointy i mechanizmy:
 
-- `GET /api/options?collection_name=...` — JSON z kategoriami i dokumentami
-  kolekcji; używany przez `app/static/js/app.js` do odświeżania filtrów po zmianie
-  kolekcji bez przeładowania całej strony. Filtry (kategorie i
-  dokumenty) są dostępne na stronie wyszukiwania.
+- `GET /api/options?collection_names=A&collection_names=B` — posortowana suma
+  kategorii i dokumentów dostępnych do wyszukiwania we wszystkich wybranych
+  kolekcjach (dla jednej kolekcji działa też `?collection_name=A`). Search i Chat
+  odświeżają obie listy po zmianie wyboru bez przeładowania strony.
+  Identyczne nazwy pokazują się raz; wybrany filtr pasuje do tej nazwy w każdej
+  przeszukiwanej kolekcji. Jeśli w Search przy kilku kolekcjach nie wybrano
+  pozycji w danej liście, pozostają w mocy filtry zapisane w profilach kolekcji.
 - `GET /lang/{pl|en}?next=/sciezka` — przełącza język interfejsu (ciasteczko
   `sse_lang`, rok ważności) i wraca na stronę `next` (tylko ścieżki lokalne).
 - `GET /search/history/{query_response_id}` — wyszukiwanie z historii: pytanie,
@@ -89,8 +92,9 @@ Konfiguracja hostów/endpointów backendu znajduje się w pliku `configs/ui-conf
   zapisane ustawienia (dla tego, czego nie zapisała — wartości domyślne), a kilka
   kolekcji pokazuje ich scalenie jak w silniku: większy limit wyników, mniejszy próg
   podobieństwa, przełącznik włączony w którejkolwiek kolekcji, reszta z pierwszej
-  kolekcji listy; filtry jednej kolekcji nie są scalane, a lista pod podpowiedzią
-  filtrów pokazuje, które kolekcje mają własne. Pasek nad panelem mówi, czyje
+  kolekcji listy. Nie scala się zapisanych filtrów; lista pod selektorami
+  pokazuje, które kolekcje mają własne. Wybór w obu selektorach jest filtrem
+  bieżącego zapytania i przy zapisie zbiorczym nie zmienia profili kolekcji. Pasek nad panelem mówi, czyje
   ustawienia są widoczne i czy panel różni się od nich („Niezapisane zmiany”).
   Zapamiętany panel (sesja i `localStorage`) wraca tylko dla tych samych kolekcji,
   dla których go wybrano; przełączniki niebędące ustawieniami kolekcji (odpowiedź
@@ -107,7 +111,7 @@ Konfiguracja hostów/endpointów backendu znajduje się w pliku `configs/ui-conf
   zapamiętuje panel w `localStorage` (`sse-search-params`, `app.js` →
   `initParamsMemory`): wartości pól oraz zwinięcie/rozwinięcie grup Kolekcja /
   Modele / Filtry i „Opcje generowania” wracają przy następnej wizycie także bez
-  uruchomienia wyszukiwania (filtry tylko dla kolekcji, w której je wybrano;
+  uruchomienia wyszukiwania (filtry tylko dla tego samego zestawu kolekcji;
   `?collection_name=` w adresie ma pierwszeństwo przed zapamiętaną kolekcją).
   Reset przekierowuje na `/search?…&params_reset=1`, co każe przeglądarce
   zapomnieć również swoją kopię.

@@ -69,6 +69,9 @@ file keeps working.
     whether they were changed since; saving in several collections asks for a confirmation,
     and only the owner of a collection can change its settings. An engine without collection
     settings keeps the previous panel.
+  - **Category and document filters** in Search and Chat list options from all selected
+    collections. Identical names are listed once and match across the selected collections;
+    these filters do not overwrite the collections' saved filters when saving in bulk.
   - Search history per collection with pre-filled filters and parameters; every entry
     shows when the search was made (`created_on` of the engine, `YYYY-MM-DD HH:MM`;
     an engine without the field shows no date).
