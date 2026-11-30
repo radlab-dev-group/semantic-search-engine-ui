@@ -28,7 +28,8 @@ uvicorn server:app --host 0.0.0.0 --port 8000
 | `UI_CONFIG_PATH` | `configs/ui-configuration.json` | ścieżka do konfiguracji API |
 | `UI_SECRET_KEY` | `change-me-in-production` | klucz podpisujący ciasteczko sesji (**zmień w produkcji**) |
 | `UI_MAX_UPLOAD_SIZE_MB` | `6000` | limit rozmiaru pojedynczego pliku przy uploadzie (w MB) |
-| `UI_MAX_UPLOAD_FILES` | `500` | maksymalna liczba plików w jednym żądaniu uploadu |
+| `UI_MAX_UPLOAD_FILES` | `500` | maksymalna liczba plików w jednym żądaniu uploadu (bez pliku metadanych) |
+| `UI_MAX_METADATA_FILE_BYTES` | `10485760` | maksymalny rozmiar opcjonalnego pliku metadanych JSON (w bajtach); silnik ma też własny limit |
 | `UI_DEFAULT_LANGUAGE` | `en` | język interfejsu (`en` / `pl`), gdy użytkownik go nie wybrał, a przeglądarka nie podaje obsługiwanego języka |
 
 Konfiguracja hostów/endpointów backendu znajduje się w pliku `configs/ui-configuration.json` (lub pod ścieżką wskazaną w `UI_CONFIG_PATH`).
@@ -300,7 +301,14 @@ podobieństwa teal → fiolet → magenta, używany m.in. w paskach `score`.
     ma zawsze całą treść.
   - **Dodaj treść**: przełącznik „Wgraj pliki” (drag & drop + podgląd
     chunkowania pokazujący stosunek `overlap` do rozmiaru chunka) /
-    „Wklej tekst”. Oba formularze (`partials/indexing_options.html`) mają
+    „Wklej tekst”. Przy wgrywaniu plików można też wybrać **Plik metadanych**
+    (`.json` w UTF-8), np. `{"raport.pdf":{"category":"raport","options":{"rok":2026}}}`.
+    UI przekazuje go w osobnym polu multipart `file_metadata_file` (wymagana
+    jest wersja API obsługująca to pole). Silnik wymaga dokładnie jednego
+    wpisu dla każdego pliku niebędącego ZIP-em;
+    archiwa i ich zawartość nie mają wpisów. Błędne metadane wstrzymują
+    upload przed zapisem, a sam JSON nie jest indeksowany.
+    Oba formularze (`partials/indexing_options.html`) mają
     wybór `chunking_mode`: **Ustawienia kolekcji** (domyślnie — do
     `indexing_options` nie trafiają klucze chunkingu, silnik dzieli tak, jak
     deklaruje kolekcja albo wg swoich domyślnych) lub **Własne wartości**
