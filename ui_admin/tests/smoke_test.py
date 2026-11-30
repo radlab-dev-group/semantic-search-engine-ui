@@ -15,6 +15,9 @@ import re
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
+
+import requests
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE_DIR))
@@ -944,6 +947,72 @@ def check_chunking(client) -> None:
         and 'class="field-slider is-invalid"'
         not in response.text.split('id="panel-add-text"')[0],
         response.text[:300],
+    )
+
+
+def check_upload_metadata(client) -> None:
+    """The original metadata file is forwarded, never added to files[]."""
+    endpoint = "/documents/upload"
+    data = {"collection_name": "user_col"}
+    documents = [("files[]", ("a.pdf", b"PDF-A", "application/pdf"))]
+    payload = '\ufeff{"a.pdf":{"category":"raport","options":{"city":"Kraków"}}}'
+    metadata = ("file_metadata_file", ("metadata.json", payload.encode("utf-8")))
+    page = client.get(endpoint, params=data).text
+    check(
+        "upload form has a separate optional JSON file input",
+        'id="file_metadata_file" name="file_metadata_file" accept=".json"' in page
+        and "Metadata file (.json, optional)" in page,
+    )
+    with patch.object(server, "MAX_UPLOAD_FILES", 1):
+        response = client.post(endpoint, data=data, files=[*documents, metadata])
+        sent = last_request("POST", "api/upload_and_index_files")
+        raw = sent.get("raw_text", "")
+        check(
+            "metadata file is forwarded unchanged as an extra part, not a document",
+            response.status_code == 200
+            and "<dd>1 file</dd>" in response.text
+            and raw.count('name="files[]"; filename=') == 1
+            and 'name="file_metadata_file"; filename="metadata.json"' in raw
+            and f"\r\n\r\n{payload}\r\n" in raw
+            and "file_metadata" not in sent.get("body", {}),
+            raw,
+        )
+        # Browsers submit an empty filename for a file input with no selection.
+        form = requests.Request(
+            "POST",
+            "http://testserver/documents/upload",
+            data=data,
+            files=[*documents, ("file_metadata_file", ("", b""))],
+        ).prepare()
+        response = client.post(
+            endpoint,
+            content=form.body,
+            headers={"Content-Type": form.headers["Content-Type"]},
+        )
+        sent = last_request("POST", "api/upload_and_index_files")
+        check(
+            "empty optional file input preserves uploads at the document limit",
+            response.status_code == 200
+            and "<dd>1 file</dd>" in response.text
+            and 'name="file_metadata_file"' not in sent.get("raw_text", ""),
+        )
+
+    response = client.post(
+        endpoint, data=data, files=[*documents, metadata, metadata]
+    )
+    check(
+        "the form rejects multiple metadata files without forwarding them",
+        "Choose one metadata file" in response.text
+        and last_request("POST", "api/upload_and_index_files") is sent,
+    )
+    rejection = {"status": False, "errors": [{"error_code": "000001_DATA"}]}
+    with patch.object(server.sse_api_engine, "upload_files", return_value=rejection):
+        response = client.post(endpoint, data=data, files=[*documents, metadata])
+    check(
+        "engine upload rejection renders a hint about JSON and file coverage",
+        "exactly one entry per non-ZIP document" in response.text
+        and "alert-error" in response.text
+        and "Indexing summary" not in response.text,
     )
 
 
@@ -2861,6 +2930,7 @@ def main() -> int:
 
         check_chunking(client)
         check_indexing(client)
+        check_upload_metadata(client)
 
         response = client.get("/search?collection_name=user_col")
         check(
