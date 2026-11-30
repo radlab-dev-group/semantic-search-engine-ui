@@ -1,10 +1,12 @@
 """Contract tests: every frontend route calls the right backend endpoint with the right fields."""
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
 from tests.conftest import calls
+from tests.mock_backend import server as mock
 
 REQUIRED = {
     "generative_model",
@@ -86,8 +88,6 @@ def test_documents_list(logged, backend_log):
 
 
 def test_documents_list_keeps_duplicate_names(logged, monkeypatch):
-    from tests.mock_backend import server as mock
-
     monkeypatch.setitem(
         mock.DOCUMENTS,
         "duplikaty",
@@ -97,9 +97,9 @@ def test_documents_list_keeps_duplicate_names(logged, monkeypatch):
             {"id": 12, "name": "overview.md", "category": "orange"},
         ],
     )
-    docs = logged.get("/ui-api/documents", params={"collection": "duplikaty"}).json()[
-        "documents"
-    ]
+    docs = logged.get(
+        "/ui-api/documents", params={"collection": "duplikaty"}
+    ).json()["documents"]
     assert len(docs) == 3
     assert [d["name"] for d in docs] == ["overview.md", "overview.md", "overview.md"]
     assert [d.get("id") for d in docs] == [12, 10, 11]
@@ -211,10 +211,12 @@ def test_history_and_resume_keep_sources_in_session(logged):
     assert detail["messages"][1]["answer"]["groups"]
 
 
-def test_resume_after_new_session_has_no_sources(settings, backend_log):
-    from tests.mock_backend import server as mock
-
-    # Two separate frontend processes (e.g. a restart): session memory does not carry over, the backend returns only messages.
+def test_resume_after_new_session_has_no_sources_with_legacy_backend(
+    settings, backend_log, monkeypatch
+):
+    # A legacy engine returns just the message history; neither process has
+    # the previous frontend session's cached answers.
+    monkeypatch.setattr(mock, "LEGACY_HISTORY", True)
     with TestClient(
         create_app(settings, transport=httpx.ASGITransport(app=mock.app))
     ) as c1:
