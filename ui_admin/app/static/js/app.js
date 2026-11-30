@@ -783,7 +783,7 @@ function restoreParams(panel, memory, collectionFromUrl, explicit = {}) {
     ? explicit.mode
     : "";
   const hasExplicit = explicitCollections.length > 0 || Boolean(explicitMode);
-  if (!memory && !hasExplicit) return;
+  if (!memory && !hasExplicit) return null;
   const fields = (memory && memory.fields) || {};
   const open = (memory && memory.open) || {};
 
@@ -799,7 +799,6 @@ function restoreParams(panel, memory, collectionFromUrl, explicit = {}) {
   // wins over the remembered one; the same goes for an explicit multi-collection
   // selection in the address.
   const collection = panel.querySelector("select[name='collection_name']");
-  let switched = false;
   if (collection && explicitCollections.length) {
     const primary = explicitCollections[0];
     if (collection.value !== primary && hasOption(collection, primary)) {
@@ -814,7 +813,6 @@ function restoreParams(panel, memory, collectionFromUrl, explicit = {}) {
     && hasOption(collection, fields.collection_name)
   ) {
     collection.value = fields.collection_name;
-    switched = true;
   }
 
   const applyField = (field) => {
@@ -863,22 +861,16 @@ function restoreParams(panel, memory, collectionFromUrl, explicit = {}) {
     rememberedSelection(fields),
     selectedCollectionNames()
   );
-  const filtersBelongHere = Boolean(collection) && fields.collection_name === collection.value;
   paramsFields(panel).forEach((field) => {
     if (field.name === "collection_name" || SELECTION_FIELDS.includes(field.name)) return;
     if (!sameSelection && settingsFields.has(field.name)) return;
-    if (!COLLECTION_FIELDS.includes(field.name)) {
-      applyField(field);
-    } else if (switched) {
-      // The options of the other collection arrive with fillSelect
-      field.addEventListener("picker:refresh", () => applyField(field), { once: true });
-    } else if (filtersBelongHere) {
-      applyField(field);
-    }
+    if (!COLLECTION_FIELDS.includes(field.name)) applyField(field);
   });
 
-  // Loads the filters and the history of the remembered collection
-  if (switched) collection.dispatchEvent(new Event("change", { bubbles: true }));
+  // Restore filters only after the picker has options for this selection.
+  return sameSelection ? Object.fromEntries(
+    COLLECTION_FIELDS.filter((name) => Array.isArray(fields[name])).map((name) => [name, fields[name]])
+  ) : null;
 }
 
 // The collections a remembered panel was chosen for.
@@ -899,9 +891,10 @@ function sameCollectionNames(left, right) {
 
 function initParamsMemory() {
   const panel = document.querySelector("[data-params]");
-  if (!panel) return;
+  if (!panel) return null;
   const url = new URL(window.location.href);
   const save = () => writeParamsMemory(snapshotParams(panel));
+  let rememberedFilters = null;
 
   if (url.searchParams.has("params_reset")) {
     // "Restore defaults": the server forgot its copy, forget ours too; the
@@ -921,7 +914,7 @@ function initParamsMemory() {
       explicitCollections.push(addressCollection);
     }
     const explicitMode = url.searchParams.get("multi_collection_mode") || "";
-    restoreParams(
+    rememberedFilters = restoreParams(
       panel,
       readParamsMemory(),
       url.searchParams.has("collection_name") || explicitCollections.length > 0,
@@ -936,6 +929,7 @@ function initParamsMemory() {
   });
   paramsGroups(panel).forEach((group) => group.addEventListener("toggle", save));
   save();
+  return rememberedFilters;
 }
 
 // The collection named in the address wins over the remembered selection on
@@ -1038,7 +1032,7 @@ function settingsNumber(value) {
 // What the panel shows for the chosen collections (expected_fields in
 // core/collection_settings.py): one collection - its settings; several - the
 // larger limit, the smaller similarity cutoff, a switch any of them turns on,
-// the rest from the first collection, and no filters.
+// the rest from the first collection, and no shared default filters.
 function expectedCollectionSettings(data, names) {
   const known = names.map((name) => data.collections[name]).filter(Boolean);
   const source = known.length ? known[0].fields || {} : data.defaults || {};
@@ -1105,14 +1099,13 @@ function selectSettingOptions(select, values) {
   });
 }
 
-// Puts settings into the panel and lets the rest of the page follow: slider
-// outputs, the blocks shown by a switch, the group summaries and the memory
-// of the panel in the browser.
-function applyCollectionSettings(panel, data, fields, { skipScoped = false } = {}) {
+// Puts shared settings into the panel. Category and document selections
+// are applied by initCollectionFilters when the corresponding options arrive.
+function applyCollectionSettings(panel, data, fields) {
   const scoped = new Set(data.scoped || []);
   const toggled = [];
   data.fields.forEach((name) => {
-    if (!(name in fields)) return;
+    if (!(name in fields) || scoped.has(name)) return;
     const value = fields[name];
     panelSettingFields(panel, name).forEach((field) => {
       if (field.type === "checkbox") {
@@ -1122,7 +1115,6 @@ function applyCollectionSettings(panel, data, fields, { skipScoped = false } = {
           toggled.push(field);
         }
       } else if (field.multiple) {
-        if (skipScoped && scoped.has(name)) return;
         selectSettingOptions(field, value);
         field.dispatchEvent(new Event("picker:refresh"));
       } else if (field.tagName === "SELECT") {
@@ -1157,14 +1149,12 @@ function initCollectionSettings() {
   const status = bar.querySelector("[data-settings-status]");
   const scopeList = panel.querySelector("[data-multi-coll-scope]");
   const scoped = data.scoped || [];
+  const filters = panel.querySelector("[data-filter-collections]");
+  const filtersLoading = () => filters?.hasAttribute("aria-busy");
   if (!button || !status) return;
   bar.hidden = false;
 
-  const initial = selectedCollectionNames();
-  let lastKey = initial.join("\n");
-  let lastPrimary = initial[0] || "";
-  // Filters of a newly chosen collection wait for its options (fillSelect)
-  let pendingScoped = null;
+  let lastKey = JSON.stringify(selectedCollectionNames());
   // The answer of the last saving, shown until the panel changes
   let notice = null;
   let noticeTimer = null;
@@ -1188,7 +1178,7 @@ function initCollectionSettings() {
 
   const differs = (expected, multi) =>
     data.fields.some((field) => {
-      if (scoped.includes(field) && (multi || pendingScoped)) return false;
+      if (scoped.includes(field) && (multi || filtersLoading())) return false;
       // The number of tokens matters only when it is pinned
       if (
         field === "max_new_tokens"
@@ -1280,7 +1270,7 @@ function initCollectionSettings() {
     bar.classList.toggle("is-dirty", dirty && !hasNonOwned);
     bar.classList.toggle("is-error", kind === "error");
     bar.classList.toggle("is-busy", saving);
-    button.disabled = saving || names.length === 0 || hasNonOwned;
+    button.disabled = saving || names.length === 0 || hasNonOwned || (!multi && filtersLoading());
     if (buttonLabel) {
       buttonLabel.textContent = multi
         ? t("settings_save_multi", { n: names.length }, "Save in {n} collections")
@@ -1304,43 +1294,14 @@ function initCollectionSettings() {
   const onSelectionChange = () => {
     scheduled = false;
     const names = selectedCollectionNames();
-    const key = names.join("\n");
+    const key = JSON.stringify(names);
     if (key !== lastKey) {
-      const primary = names[0] || "";
-      // A new primary collection loads its filter options (fillSelect)
-      const waitForOptions = names.length === 1 && primary !== lastPrimary;
       lastKey = key;
-      lastPrimary = primary;
       setNotice(null);
-      const fields = expectedCollectionSettings(data, names);
-      pendingScoped = waitForOptions
-        ? {
-          collection: primary,
-          values: Object.fromEntries(scoped.map((field) => [field, fields[field] || []])),
-        }
-        : null;
-      applyCollectionSettings(panel, data, fields, { skipScoped: waitForOptions });
+      applyCollectionSettings(panel, data, expectedCollectionSettings(data, names));
     }
     render();
   };
-
-  scoped.forEach((name) => {
-    panelSettingFields(panel, name).forEach((select) => {
-      select.addEventListener("picker:refresh", () => {
-        if (!pendingScoped || !(name in pendingScoped.values)) return;
-        if (pendingScoped.collection !== (selectedCollectionNames()[0] || "")) {
-          pendingScoped = null;
-          return;
-        }
-        const values = pendingScoped.values[name];
-        delete pendingScoped.values[name];
-        if (!Object.keys(pendingScoped.values).length) pendingScoped = null;
-        selectSettingOptions(select, values);
-        select.dispatchEvent(new Event("picker:refresh"));
-        select.dispatchEvent(new Event("change", { bubbles: true }));
-      });
-    });
-  });
 
   panel.addEventListener("change", () => {
     if (notice && notice.kind !== "busy") setNotice(null);
@@ -1490,18 +1451,6 @@ function syncPrimaryCollection(select, value) {
   select.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
-function toggleCollectionScopedFilters(isMulti) {
-  const scoped = document.querySelector("[data-coll-scoped-filters]");
-  const hint = document.querySelector("[data-multi-coll-filters-hint]");
-  if (scoped) {
-    scoped.hidden = isMulti;
-    scoped.querySelectorAll("select, input, button").forEach((field) => {
-      field.disabled = isMulti;
-    });
-  }
-  if (hint) hint.hidden = !isMulti;
-}
-
 function updateMultiCollectionBanner() {
   const banner = document.querySelector("[data-collection-banner]");
   if (!banner) return;
@@ -1511,7 +1460,8 @@ function updateMultiCollectionBanner() {
   const isMulti = checkedBoxes.length > 1;
 
   if (multiModeGroup) multiModeGroup.hidden = !isMulti;
-  toggleCollectionScopedFilters(isMulti);
+  const filtersHint = document.querySelector("[data-multi-coll-filters-hint]");
+  if (filtersHint) filtersHint.hidden = !isMulti;
 
   const metaWrap = banner.querySelector("[data-banner-meta]");
   const manageBtn = banner.querySelector("[data-banner-manage]");
@@ -1626,8 +1576,8 @@ function initMultiCollectionSelector() {
       picker.querySelectorAll(".coll-picker-item:not([hidden]) input[name='collection_names']").forEach((cb) => {
         cb.checked = true;
       });
-      picker.dispatchEvent(new Event("change", { bubbles: true }));
       updateCollStatus();
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
     });
   }
 
@@ -1636,8 +1586,8 @@ function initMultiCollectionSelector() {
       picker.querySelectorAll("input[name='collection_names']").forEach((cb) => {
         cb.checked = false;
       });
-      picker.dispatchEvent(new Event("change", { bubbles: true }));
       updateCollStatus();
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
     });
   }
 
@@ -4542,12 +4492,13 @@ document.addEventListener("DOMContentLoaded", () => {
   initThemeToggle();
   initNavToggle();
   initTabs();
-  initParamsMemory();
+  const rememberedFilters = initParamsMemory();
   initSliders();
   initParamsPanel();
   initParamsCollapse();
   initMultiCollectionSelector();
   initCollectionBanner();
+  initCollectionFilters(rememberedFilters);
   initCollectionSettings();
   initCollectionFilter();
   initCollectionIndexing();
@@ -4582,54 +4533,90 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 /* ------------------------- refresh category/document filters on demand */
-function fillSelect(element, values) {
-  if (!element) return;
-  element.innerHTML = "";
-  values.forEach((value) => {
-    const option = document.createElement("option");
-    option.value = value;
-    option.textContent = value;
-    element.appendChild(option);
-  });
-  element.dispatchEvent(new Event("picker:refresh"));
-  element.dispatchEvent(new Event("change", { bubbles: true }));
-}
+function initCollectionFilters(rememberedFilters) {
+  const filters = document.querySelector("[data-filter-collections]");
+  if (!filters) return;
+  const panel = filters.closest("[data-params]");
+  const primary = panel.querySelector("select[name='collection_name']");
+  const settings = collectionSettingsData();
+  let selection = JSON.parse(filters.dataset.filterCollections);
+  let request = null;
 
-document.addEventListener("change", async (event) => {
-  const select = event.target;
-  if (!select.matches("select[name='collection_name']")) return;
-  // The knowledge base switcher reloads the page with the other collection
-  if (select.closest("form[data-autosubmit]")) return;
-
-  const scope = select.closest("form") || document;
-  if (document.querySelector("[data-chat-container]")) {
-    resetChatToNew();
-  }
-  refreshHistory(select.value, (select.selectedOptions[0]?.textContent || "").trim());
-  refreshChatHistory(selectedCollectionNames(), (select.selectedOptions[0]?.textContent || "").trim());
-  updateCollectionBanner(select);
-  const targets = {
-    categories: scope.querySelector("select[name='categories']"),
-    documents: scope.querySelector("select[name='documents']"),
+  const update = (selected, options) => {
+    COLLECTION_FIELDS.forEach((name) => {
+      const select = filters.querySelector(`select[name="${name}"]`);
+      if (options) {
+        const values = options[name] || [];
+        const fragment = document.createDocumentFragment();
+        values.forEach((value) => fragment.append(new Option(value, value)));
+        select.replaceChildren(fragment);
+        filters.querySelector(`[data-count-for="${name}"]`).textContent = values.length;
+      } else if (!(name in selected)) {
+        return;
+      }
+      selectSettingOptions(select, selected[name]);
+      select.dispatchEvent(new Event("picker:refresh"));
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
   };
 
-  const requested = select.value;
-  try {
-    const response = await fetch(`/api/options?collection_name=${encodeURIComponent(requested)}`);
-    if (!response.ok) return;
-    const payload = await response.json();
-    if (!payload.status) return;
-    // Another collection was chosen meanwhile: its own answer fills the filters
-    if (select.value !== requested) return;
+  const load = async (names, selected) => {
+    request?.abort();
+    // Do not show or submit options from the previous collection selection.
+    if (names.length) filters.setAttribute("aria-busy", "true");
+    else filters.removeAttribute("aria-busy");
+    update({}, {});
+    if (!names.length) return;
 
-    Object.entries(targets).forEach(([key, element]) => {
-      const values = payload.body[key] || [];
-      fillSelect(element, values);
-      const counter = scope.querySelector(`[data-count-for='${key}']`);
-      if (counter) counter.textContent = values.length;
-    });
-    updateCollectionBanner(select, (payload.body.documents || []).length);
-  } catch (error) {
-    console.error("Cannot refresh collection filters", error);
-  }
-});
+    const controller = new AbortController();
+    request = controller;
+    const query = new URLSearchParams();
+    names.forEach((name) => query.append("collection_names", name));
+    let options;
+    try {
+      const response = await fetch(`/api/options?${query}`, { signal: controller.signal });
+      if (!response.ok) return;
+      const payload = await response.json();
+      if (payload.status) options = payload.body;
+    } catch (error) {
+      if (!controller.signal.aborted) console.error("Cannot refresh collection filters", error);
+    } finally {
+      // In particular, changing only the second collection invalidates the
+      // previous request even when the primary collection stayed the same.
+      if (!controller.signal.aborted) {
+        filters.removeAttribute("aria-busy");
+        if (options) {
+          update(selected, options);
+          if (names.length === 1) updateCollectionBanner(primary, options.documents.length);
+        } else {
+          panel.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }
+    }
+  };
+
+  const sync = (initial = false) => {
+    const names = selectedCollectionNames();
+    if (sameCollectionNames(selection, names)) {
+      if (initial && rememberedFilters) update(rememberedFilters);
+      return;
+    }
+    const previousPrimary = selection[0];
+    selection = names;
+    if (!initial && document.querySelector("[data-chat-container]")) resetChatToNew();
+    const label = (primary.selectedOptions[0]?.textContent || "").trim();
+    if (names[0] !== previousPrimary) refreshHistory(names[0] || "", label);
+    refreshChatHistory(names, names.length === 1 ? label : "");
+    // Settings for one collection are never copied to a wider selection.
+    const saved = names.length === 1 ? settings?.collections[names[0]]?.fields : null;
+    load(names, (initial && rememberedFilters) || saved || {});
+  };
+
+  panel.addEventListener("change", (event) => {
+    const field = event.target;
+    if (field === primary || field.name === "collection_names" || field.matches("[data-coll-picker]")) {
+      sync();
+    }
+  });
+  sync(true);
+}
