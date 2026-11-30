@@ -1173,6 +1173,7 @@ function initCollectionSettings() {
 
   const labelOf = (name) => (data.collections[name] && data.collections[name].label) || name;
   const isSaved = (name) => Boolean(data.collections[name] && data.collections[name].saved);
+  const isOwned = (name) => !data.collections[name] || data.collections[name].is_owner !== false;
 
   const setNotice = (value) => {
     notice = value;
@@ -1228,6 +1229,7 @@ function initCollectionSettings() {
   const render = () => {
     const names = selectedCollectionNames();
     const multi = names.length > 1;
+    const hasNonOwned = names.some((name) => !isOwned(name));
     const expected = expectedCollectionSettings(data, names);
     const dirty = names.length > 0 && !saving && !notice && differs(expected, multi);
 
@@ -1247,7 +1249,21 @@ function initCollectionSettings() {
         { n: names.length, saved },
         "Settings of {n} collections merged ({saved} with saved settings): where they differ, the larger value wins."
       );
+      if (hasNonOwned) {
+        text = `${text} ${t(
+          "settings_shared_multi_readonly",
+          {},
+          "A shared collection is selected — saving settings is available only for your own collections."
+        )}`;
+      }
       kind = saved ? "saved" : "";
+    } else if (hasNonOwned) {
+      text = t(
+        "settings_shared_readonly",
+        { name: labelOf(names[0]) },
+        "“{name}” is shared — only its owner can save default settings."
+      );
+      kind = isSaved(names[0]) ? "saved" : "";
     } else if (isSaved(names[0])) {
       text = t("settings_saved_in", { name: labelOf(names[0]) }, "Settings saved in “{name}”.");
       kind = "saved";
@@ -1258,13 +1274,13 @@ function initCollectionSettings() {
         "“{name}” has no saved settings: the defaults are shown."
       );
     }
-    if (dirty) text = `${text} ${t("settings_dirty", {}, "Unsaved changes.")}`;
+    if (dirty && !hasNonOwned) text = `${text} ${t("settings_dirty", {}, "Unsaved changes.")}`;
     status.textContent = text;
-    bar.classList.toggle("is-saved", kind === "saved" && !dirty);
-    bar.classList.toggle("is-dirty", dirty);
+    bar.classList.toggle("is-saved", kind === "saved" && (!dirty || hasNonOwned));
+    bar.classList.toggle("is-dirty", dirty && !hasNonOwned);
     bar.classList.toggle("is-error", kind === "error");
     bar.classList.toggle("is-busy", saving);
-    button.disabled = saving || names.length === 0;
+    button.disabled = saving || names.length === 0 || hasNonOwned;
     if (buttonLabel) {
       buttonLabel.textContent = multi
         ? t("settings_save_multi", { n: names.length }, "Save in {n} collections")
@@ -2684,12 +2700,12 @@ function initDocList() {
         update();
       });
     }
+    const rows = Array.from(form.querySelectorAll(".doc-row"));
     if (filter) {
       filter.addEventListener("input", () => {
         const query = filter.value.toLowerCase().trim();
         let shown = 0;
-        boxes.forEach((box) => {
-          const row = box.closest(".doc-row");
+        rows.forEach((row) => {
           const match = !query || (row.dataset.name || "").includes(query);
           row.classList.toggle("hidden", !match);
           if (match) shown += 1;
@@ -2781,6 +2797,169 @@ function initDocVisibility() {
         }
       });
     });
+  });
+}
+
+function initCollectionSharing() {
+  document.querySelectorAll("[data-sharing-form]").forEach((form) => {
+    const card = form.closest(".sharing-card");
+    const badge = card ? card.querySelector("[data-sharing-badge]") : null;
+    const permGroup = form.querySelector("[data-sharing-permission-group]");
+    const usersGroup = form.querySelector("[data-sharing-users-group]");
+    const countBadge = form.querySelector("[data-sharing-selected-count]");
+    const userFilter = form.querySelector("[data-sharing-user-filter]");
+    const userRows = Array.from(form.querySelectorAll("[data-sharing-user-row]"));
+    const userBoxes = Array.from(form.querySelectorAll('input[name="usernames[]"]'));
+    const selectAllBtn = form.querySelector("[data-sharing-select-all]");
+    const clearAllBtn = form.querySelector("[data-sharing-clear-all]");
+    const noMatch = form.querySelector("[data-sharing-user-nomatch]");
+    const feedback = form.querySelector("[data-sharing-feedback]");
+    const submitBtn = form.querySelector("[data-sharing-submit]");
+    const defaultLabel = submitBtn ? submitBtn.textContent.trim() : "";
+
+    const currentScope = () => {
+      const checked = form.querySelector('input[name="scope"]:checked');
+      return checked ? checked.value : "private";
+    };
+
+    const setFeedback = (message, kind) => {
+      if (!feedback) return;
+      feedback.textContent = message || "";
+      feedback.hidden = !message;
+      feedback.classList.toggle("field-msg--error", kind === "error");
+      feedback.classList.toggle("field-msg--ok", kind === "ok");
+    };
+
+    const syncSelectedCount = () => {
+      const count = userBoxes.filter((box) => box.checked).length;
+      if (countBadge) {
+        countBadge.textContent = t("sharing_selected_count", { n: count }, "Selected: {n}");
+      }
+      return count;
+    };
+
+    const syncVisibility = () => {
+      const scope = currentScope();
+      if (permGroup) permGroup.hidden = scope === "private";
+      if (usersGroup) usersGroup.hidden = scope !== "users";
+      syncSelectedCount();
+    };
+
+    const updateHeaderBadge = (sharing) => {
+      if (!badge || !sharing) return;
+      const scope = sharing.scope || "private";
+      badge.classList.toggle("badge--muted", scope === "private");
+      badge.classList.toggle("badge--brand", scope !== "private");
+      if (scope === "organisation") {
+        badge.textContent = t("sharing_badge_org", {}, "Whole organisation");
+      } else if (scope === "users") {
+        const count = Number(sharing.shared_users_count || (sharing.shared_users || []).length || 0);
+        badge.textContent = t("sharing_badge_users", { n: count }, "Selected ({n})");
+      } else {
+        badge.textContent = t("sharing_badge_private", {}, "Private");
+      }
+    };
+
+    form.querySelectorAll('input[name="scope"], input[name="permission"]').forEach((radio) => {
+      radio.addEventListener("change", () => {
+        setFeedback("", "");
+        syncVisibility();
+      });
+    });
+
+    userBoxes.forEach((box) => {
+      box.addEventListener("change", () => {
+        setFeedback("", "");
+        syncSelectedCount();
+      });
+    });
+
+    if (userFilter) {
+      userFilter.addEventListener("input", () => {
+        const query = userFilter.value.toLowerCase().trim();
+        let shown = 0;
+        userRows.forEach((row) => {
+          const match = !query || (row.dataset.search || "").includes(query);
+          row.classList.toggle("hidden", !match);
+          if (match) shown += 1;
+        });
+        if (noMatch) noMatch.classList.toggle("hidden", shown > 0);
+      });
+      userFilter.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") event.preventDefault();
+      });
+    }
+
+    if (selectAllBtn) {
+      selectAllBtn.addEventListener("click", () => {
+        userRows.forEach((row) => {
+          if (!row.classList.contains("hidden")) {
+            const box = row.querySelector('input[name="usernames[]"]');
+            if (box) box.checked = true;
+          }
+        });
+        setFeedback("", "");
+        syncSelectedCount();
+      });
+    }
+
+    if (clearAllBtn) {
+      clearAllBtn.addEventListener("click", () => {
+        userBoxes.forEach((box) => { box.checked = false; });
+        setFeedback("", "");
+        syncSelectedCount();
+      });
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (form.dataset.busy === "true") return;
+
+      const scope = currentScope();
+      if (scope === "users" && syncSelectedCount() === 0) {
+        setFeedback(
+          t("sharing_error_no_users", {}, "Select at least one organisation user."),
+          "error"
+        );
+        return;
+      }
+
+      form.dataset.busy = "true";
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = submitBtn.dataset.loadingLabel || t("sharing_saving", {}, "Saving…");
+      }
+      setFeedback("", "");
+
+      try {
+        const response = await fetch(form.action, {
+          method: "POST",
+          body: new FormData(form),
+          headers: { Accept: "application/json" },
+          credentials: "same-origin",
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (response.status === 401 || payload.login) {
+          window.location.href = "/login";
+          return;
+        }
+        if (!response.ok || !payload.status) {
+          throw new Error(payload.error || "");
+        }
+        updateHeaderBadge(payload.sharing);
+        setFeedback(payload.message || "", "ok");
+      } catch (err) {
+        setFeedback(err.message || "Error", "error");
+      } finally {
+        form.dataset.busy = "false";
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = defaultLabel;
+        }
+      }
+    });
+
+    syncVisibility();
   });
 }
 
@@ -4375,6 +4554,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initConfirmDialogs();
   initDocList();
   initDocVisibility();
+  initCollectionSharing();
   initIndexingStatus();
   initAutosubmit();
   initDismiss();
