@@ -31,7 +31,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from markupsafe import Markup
-from starlette.datastructures import FormData
+from starlette.datastructures import FormData, UploadFile
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.responses import (
     HTMLResponse,
@@ -194,15 +194,29 @@ def render_api_error(
 # Upload limits (in MB, per single uploaded file/part)
 MAX_UPLOAD_SIZE_MB = float(os.environ.get("UI_MAX_UPLOAD_SIZE_MB", "6000"))
 MAX_UPLOAD_FILES = int(os.environ.get("UI_MAX_UPLOAD_FILES", "500"))
+# Size limit of the optional metadata JSON file (bytes)
+MAX_METADATA_FILE_BYTES = int(
+    os.environ.get("UI_MAX_METADATA_FILE_BYTES", str(10 * 1024 * 1024))
+)
+UPLOAD_REJECTED_CODES = frozenset({"000001_DATA", "UPLOAD_REJECTED"})
+
+
+async def _parse_form(request: Request, max_files: int) -> FormData:
+    limit = int(MAX_UPLOAD_SIZE_MB * 1024 * 1024)
+    try:
+        return await request.form(max_files=max_files, max_part_size=limit)
+    except TypeError:  # older Starlette without the size limit argument
+        return await request.form(max_files=max_files)
 
 
 async def parsed_form(request: Request) -> FormData:
     """Form (with uploaded files) resolved before the sync endpoint runs."""
-    limit = int(MAX_UPLOAD_SIZE_MB * 1024 * 1024)
-    try:
-        return await request.form(max_files=MAX_UPLOAD_FILES, max_part_size=limit)
-    except TypeError:  # older Starlette without the size limit arguments
-        return await request.form()
+    return await _parse_form(request, MAX_UPLOAD_FILES)
+
+
+async def parsed_upload_form(request: Request) -> FormData:
+    # The browser sends a separate part even if the metadata input is empty.
+    return await _parse_form(request, MAX_UPLOAD_FILES + 1)
 
 
 # --------------------------------------------------------------------------- #
@@ -2408,7 +2422,9 @@ def upload_documents_page(request: Request):
 
 
 @app.post("/documents/upload", include_in_schema=False)
-def upload_documents_submit(request: Request, form: FormData = Depends(parsed_form)):
+def upload_documents_submit(
+    request: Request, form: FormData = Depends(parsed_upload_form)
+):
     redirect = require_login(request)
     if redirect is not None:
         return redirect
@@ -2416,24 +2432,52 @@ def upload_documents_submit(request: Request, form: FormData = Depends(parsed_fo
     token = get_token(request)
     t = translator(request)
     collection_name = form.get("collection_name", "")
-    uploaded_files = form.getlist("files[]")
+    uploaded_files = [
+        item
+        for item in form.getlist("files[]")
+        if isinstance(item, UploadFile) and item.filename
+    ]
 
     def page(**kwargs):
         return render_kb_page(
             request, "upload_documents.html", collection_name, **kwargs
         )
 
-    if not len(uploaded_files):
+    if not uploaded_files:
         return page(error=t("upload.error_no_files"))
+    if len(uploaded_files) > MAX_UPLOAD_FILES:
+        return page(error=t("upload.error_too_many_files", limit=MAX_UPLOAD_FILES))
 
+    metadata_parts = [
+        item
+        for item in form.getlist("file_metadata_file")
+        if not (
+            isinstance(item, UploadFile) and item.filename == "" and item.size == 0
+        )
+    ]
+    metadata_file = None
+    if metadata_parts:
+        candidate = metadata_parts[0]
+        if (
+            len(metadata_parts) != 1
+            or not isinstance(candidate, UploadFile)
+            or not (candidate.filename or "").lower().endswith(".json")
+        ):
+            return page(error=t("upload.metadata_error_file"), metadata_error=True)
+        if candidate.size is not None and candidate.size > MAX_METADATA_FILE_BYTES:
+            return page(error=t("upload.metadata_error_size"), metadata_error=True)
+        metadata_file = candidate
+
+    # Forward the original file. The engine alone validates the JSON mapping
+    # against the parsed document filenames before storing anything.
     indexing_options = parse_indexing_options(form)
-
     upload_response = sse_api_engine.upload_files(
         token=token,
         files_to_upload=uploaded_files,
         collection_name=collection_name,
         indexing_options=indexing_options,
         lang=t.lang,
+        file_metadata_file=metadata_file,
     )
     if upload_response is None or upload_response.get("status") is False:
         if is_read_only_error(upload_response):
@@ -2441,6 +2485,10 @@ def upload_documents_submit(request: Request, form: FormData = Depends(parsed_fo
                 add_method="files",
                 error=t("sharing.read_only_upload_error"),
             )
+        if metadata_file is not None and (
+            UPLOAD_REJECTED_CODES & engine_error_codes(upload_response)
+        ):
+            return page(error=t("upload.metadata_error_rejected"))
         problem = chunking_error(upload_response)
         if problem is not None:
             return page(
