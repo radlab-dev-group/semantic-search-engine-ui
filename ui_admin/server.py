@@ -669,12 +669,15 @@ def collection_profiles(entry: dict) -> dict:
     are filled with the defaults of the engine, so they are only the sign
     that the engine keeps settings on its collections at all.
     """
-    search, generation = collection_settings.saved_profiles(entry.get("metadata_json"))
+    search, generation = collection_settings.saved_profiles(
+        entry.get("metadata_json")
+    )
     return {
         "search_profile": search,
         "generation_profile": generation,
         "profiles_supported": (
-            "default_search_options" in entry or "default_generation_options" in entry
+            "default_search_options" in entry
+            or "default_generation_options" in entry
         ),
     }
 
@@ -1412,7 +1415,9 @@ def fetch_chat_history(
     if collection_name and not selected_names:
         selected_names = [str(collection_name)]
     if selected_names:
-        rows = [row for row in rows if _chat_matches_collections(row, selected_names)]
+        rows = [
+            row for row in rows if _chat_matches_collections(row, selected_names)
+        ]
     # newest first: ISO timestamps sort lexicographically, ids break ties
     rows.sort(key=lambda row: row["sort_key"], reverse=True)
     return rows[:HISTORY_LIMIT]
@@ -2502,10 +2507,9 @@ def search_page(request: Request):
     selected_collections = list(dict.fromkeys(selected_collections))
     collection_name = selected_collections[0] if selected_collections else ""
 
-    multi_collection_mode = (
-        request.query_params.get("multi_collection_mode")
-        or params.value("multi_collection_mode", "global_limit")
-    )
+    multi_collection_mode = request.query_params.get(
+        "multi_collection_mode"
+    ) or params.value("multi_collection_mode", "global_limit")
     if multi_collection_mode not in MULTI_COLLECTION_MODES:
         multi_collection_mode = "global_limit"
 
@@ -2690,9 +2694,7 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
     token = get_token(request)
     t = translator(request)
     raw_coll_names = form.getlist("collection_names")
-    collection_names = [
-        str(c).strip() for c in raw_coll_names if str(c).strip()
-    ]
+    collection_names = [str(c).strip() for c in raw_coll_names if str(c).strip()]
     collection_name = str(form.get("collection_name", "") or "").strip()
     if not collection_names and collection_name:
         collection_names = [collection_name]
@@ -3071,10 +3073,9 @@ def chat_page(request: Request):
         return redirect
 
     params = get_search_params(request)
-    query_coll = (
-        request.query_params.get("collection_name")
-        or request.query_params.get("collection")
-    )
+    query_coll = request.query_params.get(
+        "collection_name"
+    ) or request.query_params.get("collection")
     explicit_colls = [
         str(value).strip()
         for value in request.query_params.getlist("collection_names")
@@ -3107,12 +3108,11 @@ def chat_page(request: Request):
     selected_collections = list(dict.fromkeys(selected_collections))
     collection_name = selected_collections[0] if selected_collections else ""
 
-    multi_collection_mode = (
-        request.query_params.get("multi_collection_mode")
-        or params.value(
-            "multi_collection_mode",
-            (chat_obj or {}).get("multi_collection_mode") or "global_limit",
-        )
+    multi_collection_mode = request.query_params.get(
+        "multi_collection_mode"
+    ) or params.value(
+        "multi_collection_mode",
+        (chat_obj or {}).get("multi_collection_mode") or "global_limit",
     )
     if multi_collection_mode not in MULTI_COLLECTION_MODES:
         multi_collection_mode = "global_limit"
@@ -3367,7 +3367,9 @@ async def chat_ask(request: Request):
     if chat_id:
         chat_obj = fetch_chat_by_id(token, chat_id)
         if chat_obj:
-            saved_names = clean_collection_names(chat_obj.get("collection_names"), "")
+            saved_names = clean_collection_names(
+                chat_obj.get("collection_names"), ""
+            )
             if not saved_names and chat_obj.get("collection_name"):
                 saved_names = [str(chat_obj["collection_name"])]
             if collection_names and saved_names != collection_names:
@@ -3598,7 +3600,9 @@ def engine_error_text(result, fallback: str) -> str:
         for error in errors if isinstance(errors, list) else []:
             if isinstance(error, dict):
                 message = str(error.get("message") or error.get("msg") or "").strip()
-                code = str(error.get("error_code") or error.get("code") or "").strip()
+                code = str(
+                    error.get("error_code") or error.get("code") or ""
+                ).strip()
                 text = f"{message} ({code})" if message and code else message or code
             else:
                 text = str(error).strip()
@@ -3616,7 +3620,9 @@ COLLECTION_NOT_OWNED_CODES = {"000002___chat", "COLLECTION_NOT_FOUND"}
 
 
 @app.post("/collections/settings", include_in_schema=False)
-def collection_settings_submit(request: Request, form: FormData = Depends(parsed_form)):
+def collection_settings_submit(
+    request: Request, form: FormData = Depends(parsed_form)
+):
     """Save the parameters panel as the settings of the chosen collection(s).
 
     ``app.js`` posts the form of the panel and gets JSON back: the collections
@@ -3658,7 +3664,9 @@ def collection_settings_submit(request: Request, form: FormData = Depends(parsed
         return JSONResponse(
             {
                 "status": False,
-                "error": t("params.settings_error_unknown", names=", ".join(unknown)),
+                "error": t(
+                    "params.settings_error_unknown", names=", ".join(unknown)
+                ),
             },
             status_code=400,
         )
@@ -3697,7 +3705,9 @@ def collection_settings_submit(request: Request, form: FormData = Depends(parsed
                 search_options=search,
                 generation_options=generation,
             )
-        except Exception as exc:  # noqa: BLE001 - e.g. an engine without the endpoint
+        except (
+            Exception
+        ) as exc:  # noqa: BLE001 - e.g. an engine without the endpoint
             logger.exception("Cannot save the settings of the collection %s", name)
             result = {"status": False, "errors": [{"msg": str(exc)}]}
         if isinstance(result, dict) and result.get("status"):
