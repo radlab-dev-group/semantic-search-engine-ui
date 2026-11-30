@@ -1,7 +1,7 @@
-"""Frontend-server memory for data the backend does not return in history.
+"""Frontend-server cache for answers and the current document selection.
 
-- answer sources and footnotes (until CR-04),
-- the knowledge base and document scope of a conversation (until CR-05 and CR-18).
+History can rebuild sources and scope from current engines; the cache also
+covers older engines without history metadata and questions without a search.
 
 By default this is in-process memory with the lifetime of a session. With several frontend processes
 the implementation must be replaced by a shared one (e.g. Redis) – the `SessionStore` interface is
