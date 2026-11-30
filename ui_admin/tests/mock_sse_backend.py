@@ -766,6 +766,11 @@ def _multipart_fields(raw: bytes, content_type: str) -> dict:
 # Documents of the collection with their use_in_search flag; GET documents
 # lists only the enabled ones, unless with_disabled=true is asked for
 DOCUMENTS_IN_SEARCH = {"b.pdf": True, "a.pdf": True, "old.pdf": False}
+EXTRA_COLLECTION_DOCUMENTS = {
+    "user_strict": {"strict.pdf": True, "strict-hidden.pdf": False},
+    "user_manuals": {"manual.pdf": True},
+}
+EXTRA_COLLECTION_CATEGORIES = {"user_strict": "strict", "user_manuals": "manuals"}
 
 # Indexing (api/indexing_status).
 #
@@ -938,7 +943,11 @@ def _latest_indexing_job(collection_name):
 def _collection_documents(collection_name):
     """GET documents of a collection: the documents it always had plus the ones
     its indexing requests have created."""
-    return {**DOCUMENTS_IN_SEARCH, **(INDEXED_DOCUMENTS.get(collection_name) or {})}
+    return {
+        **DOCUMENTS_IN_SEARCH,
+        **EXTRA_COLLECTION_DOCUMENTS.get(collection_name, {}),
+        **(INDEXED_DOCUMENTS.get(collection_name) or {}),
+    }
 
 
 # GET document_content: the whole text of one document (the preview of a row
@@ -1181,8 +1190,17 @@ class MockHandler(BaseHTTPRequestHandler):
                     }
                 )
             )
+        if (
+            ep in {"categories", "documents"}
+            and _collection(query.get("collection_name")) is None
+        ):
+            return self._send({"status": False, "body": None})
         if ep == "categories":
-            return self._send(_ok({"categories": ["b", "a", None, "c"]}))
+            categories = ["b", "a", None, "c"]
+            extra = EXTRA_COLLECTION_CATEGORIES.get(query.get("collection_name"))
+            if extra:
+                categories.append(extra)
+            return self._send(_ok({"categories": categories}))
         if ep == "indexing_status":
             job = None
             if str(query.get("job_id") or "").isdigit():

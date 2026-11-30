@@ -1,10 +1,12 @@
 """Contract tests: every frontend route calls the right backend endpoint with the right fields."""
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
 from tests.conftest import calls
+from tests.mock_backend import server as mock
 
 REQUIRED = {
     "generative_model",
@@ -86,8 +88,6 @@ def test_documents_list(logged, backend_log):
 
 
 def test_documents_list_keeps_duplicate_names(logged, monkeypatch):
-    from tests.mock_backend import server as mock
-
     monkeypatch.setitem(
         mock.DOCUMENTS,
         "duplikaty",
@@ -97,9 +97,9 @@ def test_documents_list_keeps_duplicate_names(logged, monkeypatch):
             {"id": 12, "name": "overview.md", "category": "orange"},
         ],
     )
-    docs = logged.get("/ui-api/documents", params={"collection": "duplikaty"}).json()[
-        "documents"
-    ]
+    docs = logged.get(
+        "/ui-api/documents", params={"collection": "duplikaty"}
+    ).json()["documents"]
     assert len(docs) == 3
     assert [d["name"] for d in docs] == ["overview.md", "overview.md", "overview.md"]
     assert [d.get("id") for d in docs] == [12, 10, 11]
@@ -211,10 +211,12 @@ def test_history_and_resume_keep_sources_in_session(logged):
     assert detail["messages"][1]["answer"]["groups"]
 
 
-def test_resume_after_new_session_has_no_sources(settings, backend_log):
-    from tests.mock_backend import server as mock
-
-    # Two separate frontend processes (e.g. a restart): session memory does not carry over, the backend returns only messages.
+def test_resume_after_new_session_has_no_sources_with_legacy_backend(
+    settings, backend_log, monkeypatch
+):
+    # A legacy engine returns just the message history; neither process has
+    # the previous frontend session's cached answers.
+    monkeypatch.setattr(mock, "LEGACY_HISTORY", True)
     with TestClient(
         create_app(settings, transport=httpx.ASGITransport(app=mock.app))
     ) as c1:
@@ -228,7 +230,13 @@ def test_resume_after_new_session_has_no_sources(settings, backend_log):
     ) as c2:
         c2.post("/login", data={"username": "a", "password": "demo"})
         detail = c2.get(f"/ui-api/chats/{chat_id}").json()
+        r = c2.post(
+            "/ui-api/ask", json={"question": "Follow-up", "chat_id": chat_id}
+        )
+        assert r.status_code == 200
     assert detail["collection"] is None and detail["messages"][1]["legacy"] is True
+    sent = calls(backend_log, "add_user_message")[-1]["json"]
+    assert "collection_name" not in sent and "collection_names" not in sent
 
 
 def test_rate_sends_answer_id_and_scale(logged, backend_log):
@@ -290,3 +298,267 @@ def test_language_switch_changes_lang_param(logged, backend_log):
     logged.get("/lang/en", follow_redirects=False)
     logged.get("/ui-api/collections")
     assert calls(backend_log, "collections")[-1]["params"]["lang"] == "en"
+
+
+AI, HR = "regulacje_ai", "polityki_hr"
+
+
+def test_multi_collection_chat_and_followup_pass_full_scope_and_mode(
+    logged, backend_log
+):
+    scope = {
+        "collection_names": [f" {AI} ", HR, AI],
+        "multi_collection_mode": "per_collection",
+        "documents_by_collection": {AI: [mock.PRZ, mock.PRZ], HR: [mock.PRZ]},
+    }
+    response = logged.post(
+        "/ui-api/ask", json={"question": "Compare the guides", **scope}
+    )
+    assert response.status_code == 200, response.text
+    chat = response.json()
+    for endpoint in ("new_chat", "add_user_message"):
+        event = calls(backend_log, endpoint)[0]
+        payload = event["json"]
+        assert event["auth"] == "Token mock-token"
+        assert payload["collection_name"] == AI and payload["collection_names"] == [
+            AI,
+            HR,
+        ]
+        assert payload["multi_collection_mode"] == "per_collection"
+        assert payload["search_options"]["collection_search_options"] == {
+            AI: {"documents": [mock.PRZ]},
+            HR: {"documents": [mock.PRZ]},
+        }
+        assert "documents" not in payload["search_options"]
+        assert not payload["options"]["use_doc_names_in_response"]
+        assert payload["options"]["system_prompt_with_enumerated_documents"]
+    assert (
+        "numbered sources"
+        in calls(backend_log, "add_user_message")[0]["json"]["system_prompt"]
+    )
+    answer = chat["answer"]
+    assert answer["scope_count"] == 2 and answer["cited"] and not answer["approx"]
+    assert {(g["name"], g["collection_name"]) for g in answer["groups"]} == {
+        (mock.PRZ, AI),
+        (mock.PRZ, HR),
+    }
+    listed = logged.get("/ui-api/chats").json()["chats"][0]
+    assert (
+        listed["collection_names"] == [AI, HR]
+        and listed["multi_collection_mode"] == "per_collection"
+    )
+
+    # A follow-up with all boxes checked must clear the stored filter on
+    # each collection, not only on the shared/flat options.
+    response = logged.post(
+        "/ui-api/ask",
+        json={
+            **scope,
+            "question": "All documents now",
+            "chat_id": chat["chat_id"],
+            "documents_by_collection": {AI: None, HR: None},
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert len(calls(backend_log, "new_chat")) == 1
+    payload = calls(backend_log, "add_user_message")[-1]["json"]
+    assert payload["chat_id"] == chat["chat_id"]
+    assert (
+        payload["collection_names"] == [AI, HR]
+        and payload["multi_collection_mode"] == "per_collection"
+    )
+    assert payload["search_options"]["collection_search_options"] == {
+        name: {"documents": []} for name in [AI, HR]
+    }
+    assert mock.RAD in {g["name"] for g in response.json()["answer"]["groups"]}
+
+
+def test_empty_document_group_is_skipped_and_history_restores_original_scope(
+    logged, backend_log
+):
+    documents = {AI: [], HR: [mock.PRZ]}
+    response = logged.post(
+        "/ui-api/ask",
+        json={
+            "question": "HR guide only",
+            "collection_names": [AI, HR],
+            "documents_by_collection": documents,
+            "multi_collection_mode": "per_collection",
+        },
+    )
+    assert response.status_code == 200, response.text
+    chat = response.json()
+    assert calls(backend_log, "new_chat")[0]["json"]["collection_names"] == [AI, HR]
+    add = calls(backend_log, "add_user_message")[0]["json"]
+    assert add["collection_name"] == HR and "collection_names" not in add
+    assert add["search_options"]["collection_search_options"] == {
+        HR: {"documents": [mock.PRZ]}
+    }
+    source = chat["answer"]["citations"]["1"]
+    assert (
+        source["collection_name"],
+        source["name"],
+        source["document_id"],
+        source["page"],
+    ) == (HR, mock.PRZ, 221, 2)
+    detail = logged.get(f"/ui-api/chats/{chat['chat_id']}").json()
+    assert detail["collection_names"] == [AI, HR]
+    assert detail["multi_collection_mode"] == "per_collection"
+    assert detail["documents_by_collection"] == documents
+
+
+def test_fresh_frontend_session_recovers_multi_scope_sources_and_filters(
+    settings, logged, backend_log
+):
+    # The last turn searched just the secondary collection. This reply's
+    # raw citation isn't tagged as multi; history must use the query scope.
+    docs = {AI: [], HR: [mock.PRZ]}
+    chat = logged.post(
+        "/ui-api/ask",
+        json={
+            "question": "Question",
+            "collection_names": [AI, HR],
+            "multi_collection_mode": "per_collection",
+            "documents_by_collection": docs,
+        },
+    ).json()
+    with TestClient(
+        create_app(settings, transport=httpx.ASGITransport(app=mock.app))
+    ) as fresh:
+        fresh.post("/login", data={"username": "anna", "password": "demo"})
+        detail = fresh.get(f"/ui-api/chats/{chat['chat_id']}").json()
+        assert detail["collection_names"] == [AI, HR]
+        assert detail["multi_collection_mode"] == "per_collection"
+        assert detail["documents_by_collection"] == docs
+        assert (
+            detail["messages"][1]["answer"]["citations"]
+            == chat["answer"]["citations"]
+        )
+        r = fresh.post(
+            "/ui-api/ask",
+            json={
+                "question": "Follow-up",
+                "chat_id": chat["chat_id"],
+                "collection_names": detail["collection_names"],
+                "multi_collection_mode": detail["multi_collection_mode"],
+                "documents_by_collection": detail["documents_by_collection"],
+            },
+        )
+        assert r.status_code == 200 and not r.json()["answer"]["no_sources"]
+    assert len(calls(backend_log, "new_chat")) == 1
+    assert (
+        calls(backend_log, "add_user_message")[-1]["json"]["collection_name"] == HR
+    )
+
+
+@pytest.mark.parametrize(
+    ("scope", "error"),
+    [
+        ({"collection_names": [], "collection": AI}, "no_collection"),
+        ({"collection_names": [" "]}, "no_collection"),
+        (
+            {
+                "collection_names": [AI, HR],
+                "documents_by_collection": {AI: [], HR: []},
+            },
+            "no_documents",
+        ),
+        (
+            {
+                "collection_names": [AI, HR],
+                "documents_by_collection": {"other": [mock.PRZ]},
+            },
+            "invalid_document_scope",
+        ),
+        (
+            {"collection_names": [AI, HR], "documents": [mock.PRZ]},
+            "invalid_document_scope",
+        ),
+    ],
+)
+def test_rejects_empty_and_mismatched_multi_scope_before_backend_call(
+    logged, backend_log, scope, error
+):
+    r = logged.post("/ui-api/ask", json={"question": "Q", **scope})
+    assert r.status_code == 400 and r.json()["error"] == error
+    assert not calls(backend_log, "new_chat") and not calls(
+        backend_log, "add_user_message"
+    )
+
+
+def test_single_document_filter_can_be_cleared_in_follow_up(logged, backend_log):
+    chat = logged.post(
+        "/ui-api/ask",
+        json={"question": "Q", "collection_names": [AI], "documents": [mock.PRZ]},
+    ).json()
+    r = logged.post(
+        "/ui-api/ask",
+        json={
+            "question": "Q2",
+            "collection": AI,
+            "chat_id": chat["chat_id"],
+            "documents": None,
+        },
+    )
+    assert r.status_code == 200
+    payload = calls(backend_log, "add_user_message")[-1]["json"]
+    assert payload["collection_name"] == AI and "collection_names" not in payload
+    assert payload["search_options"]["documents"] == []
+    assert mock.RAD in {g["name"] for g in r.json()["answer"]["groups"]}
+
+
+def test_configured_filters_are_preserved_with_no_checkbox_filter(
+    settings, logged, backend_log
+):
+    settings.search_options.update(
+        collection_search_options={
+            AI: {"documents": [mock.PRZ]},
+            HR: {"documents": []},
+        },
+        documents=[mock.RAD],
+    )
+    r = logged.post(
+        "/ui-api/ask", json={"question": "Q", "collection_names": [AI, HR]}
+    )
+    assert r.status_code == 200
+    sent = calls(backend_log, "add_user_message")[-1]["json"]["search_options"]
+    assert sent == settings.search_options and "multi_collection_mode" not in sent
+    # Explicit select-all restores frontend defaults, including an explicitly
+    # empty per-collection setting overriding the flat one.
+    r = logged.post(
+        "/ui-api/ask",
+        json={
+            "question": "Q2",
+            "chat_id": r.json()["chat_id"],
+            "collection_names": [AI, HR],
+            "documents_by_collection": {AI: None, HR: None},
+        },
+    )
+    assert r.status_code == 200
+    assert (
+        calls(backend_log, "add_user_message")[-1]["json"]["search_options"]
+        == settings.search_options
+    )
+
+
+def test_skipping_one_group_keeps_default_filter_of_untouched_group(
+    settings, logged, backend_log
+):
+    settings.search_options["collection_search_options"] = {
+        HR: {"documents": [mock.PRZ]}
+    }
+    r = logged.post(
+        "/ui-api/ask",
+        json={
+            "question": "Q",
+            "collection_names": [AI, HR],
+            "documents_by_collection": {AI: []},
+        },
+    )
+    assert r.status_code == 200
+    sent = calls(backend_log, "add_user_message")[0]["json"]
+    assert sent["collection_name"] == HR
+    assert sent["search_options"]["collection_search_options"] == {
+        HR: {"documents": [mock.PRZ]}
+    }
+    assert {g["name"] for g in r.json()["answer"]["groups"]} == {mock.PRZ}

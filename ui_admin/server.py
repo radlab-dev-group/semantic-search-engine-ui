@@ -31,7 +31,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from markupsafe import Markup
-from starlette.datastructures import FormData
+from starlette.datastructures import FormData, UploadFile
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.responses import (
     HTMLResponse,
@@ -194,15 +194,29 @@ def render_api_error(
 # Upload limits (in MB, per single uploaded file/part)
 MAX_UPLOAD_SIZE_MB = float(os.environ.get("UI_MAX_UPLOAD_SIZE_MB", "6000"))
 MAX_UPLOAD_FILES = int(os.environ.get("UI_MAX_UPLOAD_FILES", "500"))
+# Size limit of the optional metadata JSON file (bytes)
+MAX_METADATA_FILE_BYTES = int(
+    os.environ.get("UI_MAX_METADATA_FILE_BYTES", str(10 * 1024 * 1024))
+)
+UPLOAD_REJECTED_CODES = frozenset({"000001_DATA", "UPLOAD_REJECTED"})
+
+
+async def _parse_form(request: Request, max_files: int) -> FormData:
+    limit = int(MAX_UPLOAD_SIZE_MB * 1024 * 1024)
+    try:
+        return await request.form(max_files=max_files, max_part_size=limit)
+    except TypeError:  # older Starlette without the size limit argument
+        return await request.form(max_files=max_files)
 
 
 async def parsed_form(request: Request) -> FormData:
     """Form (with uploaded files) resolved before the sync endpoint runs."""
-    limit = int(MAX_UPLOAD_SIZE_MB * 1024 * 1024)
-    try:
-        return await request.form(max_files=MAX_UPLOAD_FILES, max_part_size=limit)
-    except TypeError:  # older Starlette without the size limit arguments
-        return await request.form()
+    return await _parse_form(request, MAX_UPLOAD_FILES)
+
+
+async def parsed_upload_form(request: Request) -> FormData:
+    # The browser sends a separate part even if the metadata input is empty.
+    return await _parse_form(request, MAX_UPLOAD_FILES + 1)
 
 
 # --------------------------------------------------------------------------- #
@@ -721,32 +735,30 @@ def collection_indexing(token: str, collection_name: str) -> dict | None:
     }
 
 
-def fetch_collection_filters(token: str, collection_name: str) -> dict:
-    """Categories and documents of a single collection (sidebar filters)."""
-    categories: list = []
-    documents: list = []
-
-    if not collection_name:
-        return {"categories": categories, "documents": documents}
-
-    categories_result = sse_api_engine.list_categories_from_collection(
-        token=token, collection_name=collection_name
-    )
-    if categories_result.get("status"):
-        raw = categories_result.get("body", {}).get("categories", []) or []
-        categories = sorted(c for c in raw if c is not None and len(c))
-
-    documents_result = sse_api_engine.list_documents_from_collection(
-        token=token, collection_name=collection_name
-    )
-    if documents_result.get("status"):
-        documents = sorted(
-            doc["name"]
-            for doc in documents_result["body"]["documents"]
-            if len(doc["name"]) and doc.get("use_in_search", True) is not False
+def fetch_collection_filters(token: str, collection_names: list[str]) -> dict:
+    """Unions of the filter names used in search in the selected collections."""
+    categories: set[str] = set()
+    documents: set[str] = set()
+    for name in collection_names:
+        categories_result = sse_api_engine.list_categories_from_collection(
+            token=token, collection_name=name
         )
+        if categories_result.get("status"):
+            raw = (categories_result.get("body") or {}).get("categories") or []
+            categories.update(cat for cat in raw if isinstance(cat, str) and cat)
 
-    return {"categories": categories, "documents": documents}
+        documents_result = sse_api_engine.list_documents_from_collection(
+            token=token, collection_name=name
+        )
+        if documents_result.get("status"):
+            raw = (documents_result.get("body") or {}).get("documents") or []
+            documents.update(
+                doc["name"]
+                for doc in raw
+                if doc.get("name") and doc.get("use_in_search", True) is not False
+            )
+
+    return {"categories": sorted(categories), "documents": sorted(documents)}
 
 
 def document_row(entry) -> dict | None:
@@ -1058,15 +1070,16 @@ def fetch_generative_models(token: str) -> list:
     return []
 
 
-def fetch_page_context(token: str, collection_name: str = "") -> dict:
-    """All data required to render the search page."""
+def fetch_page_context(token: str, collection_names: list[str]) -> dict:
+    """Collections, models and filters required to render Search or Chat."""
     data = fetch_collection_rows(token)
     if "error" in data:
         return {"error": data["error"]}
 
     # Rows with the full (display) name; the internal name is the value sent
     collections = data["collections"]
-    selected = next((c for c in collections if c["name"] == collection_name), None)
+    primary = collection_names[0] if collection_names else ""
+    selected = next((c for c in collections if c["name"] == primary), None)
     generative_models = fetch_generative_models(token)
     context = {
         "collections": collections,
@@ -1078,7 +1091,7 @@ def fetch_page_context(token: str, collection_name: str = "") -> dict:
             collections, generative_models
         ),
     }
-    context.update(fetch_collection_filters(token, collection_name))
+    context.update(fetch_collection_filters(token, collection_names))
     return context
 
 
@@ -1097,20 +1110,6 @@ def parse_min_similarity(raw) -> float:
     return round(min(1.0, max(0.0, value)), 2)
 
 
-#: Filter names bound to the documents/categories of one collection.  They
-#: must not be sent to a multi-collection search: the same names rarely exist
-#: in the other collections and would suppress their results.
-MULTI_COLLECTION_SCOPED_FILTERS = (
-    "categories",
-    "documents",
-    "documents_names",
-    "relative_paths",
-    "relative_path_contains",
-    "metadata_filters",
-    "metadata_filter_groups",
-    "templates",
-    "only_template_documents",
-)
 MULTI_COLLECTION_MODES = ("per_collection", "global_limit")
 
 
@@ -2408,7 +2407,9 @@ def upload_documents_page(request: Request):
 
 
 @app.post("/documents/upload", include_in_schema=False)
-def upload_documents_submit(request: Request, form: FormData = Depends(parsed_form)):
+def upload_documents_submit(
+    request: Request, form: FormData = Depends(parsed_upload_form)
+):
     redirect = require_login(request)
     if redirect is not None:
         return redirect
@@ -2416,24 +2417,52 @@ def upload_documents_submit(request: Request, form: FormData = Depends(parsed_fo
     token = get_token(request)
     t = translator(request)
     collection_name = form.get("collection_name", "")
-    uploaded_files = form.getlist("files[]")
+    uploaded_files = [
+        item
+        for item in form.getlist("files[]")
+        if isinstance(item, UploadFile) and item.filename
+    ]
 
     def page(**kwargs):
         return render_kb_page(
             request, "upload_documents.html", collection_name, **kwargs
         )
 
-    if not len(uploaded_files):
+    if not uploaded_files:
         return page(error=t("upload.error_no_files"))
+    if len(uploaded_files) > MAX_UPLOAD_FILES:
+        return page(error=t("upload.error_too_many_files", limit=MAX_UPLOAD_FILES))
 
+    metadata_parts = [
+        item
+        for item in form.getlist("file_metadata_file")
+        if not (
+            isinstance(item, UploadFile) and item.filename == "" and item.size == 0
+        )
+    ]
+    metadata_file = None
+    if metadata_parts:
+        candidate = metadata_parts[0]
+        if (
+            len(metadata_parts) != 1
+            or not isinstance(candidate, UploadFile)
+            or not (candidate.filename or "").lower().endswith(".json")
+        ):
+            return page(error=t("upload.metadata_error_file"), metadata_error=True)
+        if candidate.size is not None and candidate.size > MAX_METADATA_FILE_BYTES:
+            return page(error=t("upload.metadata_error_size"), metadata_error=True)
+        metadata_file = candidate
+
+    # Forward the original file. The engine alone validates the JSON mapping
+    # against the parsed document filenames before storing anything.
     indexing_options = parse_indexing_options(form)
-
     upload_response = sse_api_engine.upload_files(
         token=token,
         files_to_upload=uploaded_files,
         collection_name=collection_name,
         indexing_options=indexing_options,
         lang=t.lang,
+        file_metadata_file=metadata_file,
     )
     if upload_response is None or upload_response.get("status") is False:
         if is_read_only_error(upload_response):
@@ -2441,6 +2470,10 @@ def upload_documents_submit(request: Request, form: FormData = Depends(parsed_fo
                 add_method="files",
                 error=t("sharing.read_only_upload_error"),
             )
+        if metadata_file is not None and (
+            UPLOAD_REJECTED_CODES & engine_error_codes(upload_response)
+        ):
+            return page(error=t("upload.metadata_error_rejected"))
         problem = chunking_error(upload_response)
         if problem is not None:
             return page(
@@ -2514,7 +2547,7 @@ def search_page(request: Request):
         multi_collection_mode = "global_limit"
 
     token = get_token(request)
-    data = fetch_page_context(token, collection_name)
+    data = fetch_page_context(token, selected_collections)
     if "error" in data:
         return render_api_error(request, data["error"])
     t = translator(request)
@@ -2567,7 +2600,7 @@ class SearchParams:
     nothing was submitted yet and the template defaults apply.
     """
 
-    # Fields filled per collection (their options depend on it)
+    # Filters whose options depend on the selected collections.
     COLLECTION_FIELDS = ("categories", "documents")
 
     def __init__(self, values: dict[str, list[str]] | None = None) -> None:
@@ -2597,9 +2630,9 @@ class SearchParams:
     def selected(self, name: str, value) -> bool:
         return str(value) in self.values.get(name, [])
 
-    def for_collection(self, collection_name: str) -> "SearchParams":
-        """Copy without the filters when another collection is shown."""
-        if self.value("collection_name", "") == collection_name:
+    def for_selection(self, names: list[str]) -> "SearchParams":
+        """Copy without the filters when the collection selection differs."""
+        if set(self.selection()) == set(names):
             return self
         return SearchParams(
             {
@@ -2641,9 +2674,8 @@ def panel_search_params(
     off, ...) stay as they were.  An engine without collection settings
     (``settings`` is ``None``) keeps the old behaviour.
     """
-    primary = selection[0] if selection else ""
     if not settings:
-        return params.for_collection(primary)
+        return params.for_selection(selection)
     if params and set(params.selection()) == set(selection):
         return params
     if params:
@@ -2716,17 +2748,12 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
     search_options = options["search_options"]
     answer_options = options["answer_options"]
     run_models_options = options["run_models_options"]
-    is_multi = len(collection_names) > 1
-    if is_multi:
-        search_options["multi_collection_mode"] = multi_collection_mode
-        # Filters of the primary collection must not filter the other ones.
-        search_payload_options = {
-            key: value
-            for key, value in search_options.items()
-            if key not in MULTI_COLLECTION_SCOPED_FILTERS
-        }
-    else:
-        search_payload_options = dict(search_options)
+    if len(collection_names) > 1:
+        # A nonempty picker is an explicit filter across the selection. With
+        # no choice, keep the filters defined in each collection's profile.
+        for field in SearchParams.COLLECTION_FIELDS:
+            if not search_options[field]:
+                search_options.pop(field)
     # The sidebar keeps the chosen options instead of the defaults
     search_params = remember_search_params(
         request,
@@ -2739,7 +2766,7 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
     )
 
     def page(**kwargs):
-        data = fetch_page_context(token, collection_name)
+        data = fetch_page_context(token, collection_names)
         if "error" in data:
             return render_api_error(request, data["error"])
         return render_page(
@@ -2771,7 +2798,7 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
             collection_names if len(collection_names) > 1 else collection_name
         ),
         question=question,
-        options=search_payload_options,
+        options=search_options,
         multi_collection_mode=multi_collection_mode,
     )
     if results.get("status") is False:
@@ -3035,7 +3062,8 @@ def search_history_entry(request: Request, query_response_id: int):
     set_state(request, **{LAST_QUERY_RESPONSE_ID: last_response_id})
 
     params = get_search_params(request)
-    data = fetch_page_context(token, collection_name)
+    selection = [collection_name] if collection_name else []
+    data = fetch_page_context(token, selection)
     if "error" in data:
         return render_api_error(request, data["error"])
     return render_page(
@@ -3046,7 +3074,7 @@ def search_history_entry(request: Request, query_response_id: int):
         prompt=answer.get("query_instruction_prompt") or params.value("prompt", ""),
         search_params=panel_search_params(
             params,
-            [collection_name] if collection_name else [],
+            selection,
             data.get("collection_settings"),
         ),
         history=fetch_search_history(token, collection_name),
@@ -3117,7 +3145,7 @@ def chat_page(request: Request):
     if multi_collection_mode not in MULTI_COLLECTION_MODES:
         multi_collection_mode = "global_limit"
 
-    data = fetch_page_context(token, collection_name)
+    data = fetch_page_context(token, selected_collections)
     if "error" in data:
         return render_api_error(request, data["error"])
     selected_collection_labels = collection_labels(
@@ -3574,7 +3602,10 @@ def api_options(request: Request, collection_name: str = ""):
     if redirect_target is not None:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
 
-    filters = fetch_collection_filters(get_token(request), collection_name)
+    names = clean_collection_names(
+        request.query_params.getlist("collection_names"), collection_name
+    )
+    filters = fetch_collection_filters(get_token(request), names)
     return JSONResponse({"status": True, "body": filters})
 
 

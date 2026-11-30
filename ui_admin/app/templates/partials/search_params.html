@@ -318,9 +318,9 @@
         <span class="field-slider__desc">{{ t('params.min_similarity_desc') }}</span>
       </div>
 
-      <div data-coll-scoped-filters{% if is_multi %} hidden{% endif %}>
+      <div data-filter-collections="{{ chosen_collections | tojson | forceescape }}">
         <label for="categories">{{ t('params.categories') }} <span class="muted">(<span data-count-for="categories">{{ categories | length }}</span>)</span></label>
-        <select id="categories" name="categories" multiple size="5" data-picker{% if is_multi %} disabled{% endif %}>
+        <select id="categories" name="categories" multiple size="5" data-picker>
           {% for cat in categories %}
             <option value="{{ cat }}"{{ selected('categories', cat) }}>{{ cat }}</option>
           {% endfor %}
@@ -328,7 +328,7 @@
         <p class="muted" data-picker-hint>{{ t('params.categories_hint') }}</p>
 
         <label for="documents">{{ t('params.documents') }} <span class="muted">(<span data-count-for="documents">{{ documents | length }}</span>)</span></label>
-        <select id="documents" name="documents" multiple size="5" data-picker{% if is_multi %} disabled{% endif %}>
+        <select id="documents" name="documents" multiple size="5" data-picker>
           {% for doc in documents %}
             <option value="{{ doc }}"{{ selected('documents', doc) }}>{{ doc }}</option>
           {% endfor %}

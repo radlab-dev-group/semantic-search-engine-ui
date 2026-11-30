@@ -103,6 +103,26 @@
                 </div>
                 <ul class="file-list" id="file-list" role="list"></ul>
               </div>
+              <div class="upload-metadata">
+                <label for="file_metadata_file">{{ t('upload.metadata_file') }}</label>
+                <div class="upload-metadata__picker">
+                  <input type="file" id="file_metadata_file" name="file_metadata_file" accept=".json"
+                         aria-describedby="metadata-file-hint"{% if metadata_error %} aria-invalid="true"{% endif %}>
+                  <button type="button" class="btn btn--ghost btn--sm" data-metadata-clear hidden>{{ t('upload.remove_metadata_file') }}</button>
+                </div>
+                <p class="muted" id="metadata-file-hint">{{ t('upload.metadata_hint') }}</p>
+                <details class="expander">
+                  <summary>{{ t('upload.metadata_example') }}</summary>
+                  <div class="expander-body">
+                    <pre class="json"><code>{
+  "report.pdf": {
+    "category": "report",
+    "options": {"year": 2026}
+  }
+}</code></pre>
+                  </div>
+                </details>
+              </div>
             </div>
 
             <div class="card card--subtle">
