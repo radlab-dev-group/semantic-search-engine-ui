@@ -141,7 +141,9 @@ def check_i18n(client) -> None:
             for key in MULTI_COLLECTION_KEYS
         )
         and all(en[key] != pl[key] for key in MULTI_COLLECTION_KEYS),
-        str([key for key in MULTI_COLLECTION_KEYS if key not in en or key not in pl]),
+        str(
+            [key for key in MULTI_COLLECTION_KEYS if key not in en or key not in pl]
+        ),
     )
     check(
         "polish plural forms",
@@ -322,9 +324,7 @@ def check_multi_collection(client) -> None:
             "documents": "doc-a.pdf",
         }
         if generative:
-            fields.update(
-                {"use_qa_generative": "on", "qa_gen_model": "llama-8b"}
-            )
+            fields.update({"use_qa_generative": "on", "qa_gen_model": "llama-8b"})
         return client.post("/search", data=fields)
 
     # --- Option (a): a pool of results from each collection ---------------- #
@@ -352,7 +352,7 @@ def check_multi_collection(client) -> None:
         r'name="collection_names" value="user_strict"[^>]*checked', per_html, re.S
     )
     mode_group_hidden = re.search(
-        r'data-multi-coll-mode-group[^>]*\shidden', per_html
+        r"data-multi-coll-mode-group[^>]*\shidden", per_html
     )
     check(
         "two selected collections reveal the mode radios and remember selection",
@@ -372,9 +372,7 @@ def check_multi_collection(client) -> None:
         and "All collections" in per_html
         and "Collection: Moje dokumenty" in per_html
         and "Collection: Sztywny podział" in per_html
-        and all(
-            f"doc-{letter}.pdf" in per_html for letter in ("a", "b", "c", "d")
-        )
+        and all(f"doc-{letter}.pdf" in per_html for letter in ("a", "b", "c", "d"))
         and len(re.findall(r"data-hit data-doc=", per_html)) == 4,
         str(re.findall(r'data-hit data-doc="([^"]*)"', per_html)),
     )
@@ -646,17 +644,22 @@ def check_chunking(client) -> None:
     for route in ("/search", "/chat"):
         for collection, expected in (
             ("user_col", ("Embedder: embedder-a", "Re-ranker: reranker-a")),
-            ("user_kol", (
-                "Embedder: API does not provide the model name",
-                "Re-ranker: API does not provide the model name",
-            )),
+            (
+                "user_kol",
+                (
+                    "Embedder: API does not provide the model name",
+                    "Re-ranker: API does not provide the model name",
+                ),
+            ),
         ):
             html = client.get(route, params={"collection_name": collection}).text
             check(
                 f"{route} shows model information for {collection} without hiding it",
-                'data-banner-models-wrap title=' in html
-                and all(f'>{text}</span>' in html for text in expected)
-                and not re.search(r'data-banner-(?:embedder|reranker)\s+hidden', html),
+                "data-banner-models-wrap title=" in html
+                and all(f">{text}</span>" in html for text in expected)
+                and not re.search(
+                    r"data-banner-(?:embedder|reranker)\s+hidden", html
+                ),
             )
 
     # Untouched defaults: no "chunking" in the request, strict off
@@ -1286,12 +1289,28 @@ def check_collection_settings(client) -> None:
     )
     data = {
         "collections": {
-            "a": {"fields": dict(defaults, results_count="10", min_similarity="0.6",
-                                 hybrid_search=False, rerank_results=False,
-                                 temperature="0.2", categories=["k"])},
-            "b": {"fields": dict(defaults, results_count="30", min_similarity="0.3",
-                                 hybrid_search=False, rerank_results=True,
-                                 temperature="0.9", categories=["m"])},
+            "a": {
+                "fields": dict(
+                    defaults,
+                    results_count="10",
+                    min_similarity="0.6",
+                    hybrid_search=False,
+                    rerank_results=False,
+                    temperature="0.2",
+                    categories=["k"],
+                )
+            },
+            "b": {
+                "fields": dict(
+                    defaults,
+                    results_count="30",
+                    min_similarity="0.3",
+                    hybrid_search=False,
+                    rerank_results=True,
+                    temperature="0.9",
+                    categories=["m"],
+                )
+            },
         },
         "defaults": defaults,
     }
@@ -1306,7 +1325,8 @@ def check_collection_settings(client) -> None:
         and merged["temperature"] == "0.2"
         and merged["categories"] == []
         and cs.expected_fields(data, ["b"])["categories"] == ["m"]
-        and cs.expected_fields(data, [])["results_count"] == defaults["results_count"],
+        and cs.expected_fields(data, [])["results_count"]
+        == defaults["results_count"],
         str(merged),
     )
 
@@ -1392,7 +1412,7 @@ def check_collection_settings(client) -> None:
     check(
         "the page carries the settings of every collection for app.js",
         "data-settings-bar hidden" in manuals_html
-        and 'data-settings-save' in manuals_html
+        and "data-settings-save" in manuals_html
         and data.get("collections", {}).get("user_manuals", {}).get("saved") is True
         and data["collections"]["user_col"]["saved"] is False
         and data["collections"]["user_manuals"]["fields"]["results_count"] == "15"
@@ -1498,7 +1518,9 @@ def check_collection_settings(client) -> None:
     before = len(requests_to("api/set_collection_options"))
     response = client.post(
         "/collections/settings",
-        data=dict(form, collection_names=["user_col", "user_notes"], categories=["a"]),
+        data=dict(
+            form, collection_names=["user_col", "user_notes"], categories=["a"]
+        ),
         headers={"Accept": "application/json"},
     )
     multi_requests = requests_to("api/set_collection_options")[before:]
@@ -1615,6 +1637,441 @@ def check_collection_settings(client) -> None:
     )
 
     COLLECTIONS[:] = original
+
+
+SHARING_KEYS = (
+    "sharing.eyebrow",
+    "sharing.heading",
+    "sharing.desc",
+    "sharing.badge_private",
+    "sharing.badge_organisation",
+    "sharing.badge_users",
+    "sharing.badge_groups",
+    "sharing.badge_shared",
+    "sharing.scope_legend",
+    "sharing.scope_private",
+    "sharing.scope_private_desc",
+    "sharing.scope_organisation",
+    "sharing.scope_organisation_desc",
+    "sharing.scope_users",
+    "sharing.scope_users_desc",
+    "sharing.permission_legend",
+    "sharing.perm_read",
+    "sharing.perm_read_desc",
+    "sharing.perm_write",
+    "sharing.perm_write_desc",
+    "sharing.perm_read_short",
+    "sharing.perm_write_short",
+    "sharing.users_label",
+    "sharing.users_filter_placeholder",
+    "sharing.users_select_all",
+    "sharing.users_clear",
+    "sharing.users_empty_org",
+    "sharing.users_no_match",
+    "sharing.card_private_action",
+    "sharing.card_org_status",
+    "sharing.card_users_status",
+    "sharing.card_groups_status",
+    "sharing.card_shared_by",
+    "sharing.card_manage_title",
+    "sharing.submit",
+    "sharing.submitting",
+    "sharing.saved_private",
+    "sharing.saved_organisation",
+    "sharing.saved_users",
+    "sharing.error_no_users",
+    "sharing.error_user_not_found",
+    "sharing.error_not_owner",
+    "sharing.error_save",
+    "sharing.shared_info_heading",
+    "sharing.shared_owner_label",
+    "sharing.shared_role_label",
+    "sharing.shared_note",
+    "sharing.upload_read_only_hint",
+    "sharing.read_only_upload_title",
+    "sharing.read_only_upload_desc",
+    "sharing.read_only_upload_error",
+    "js.settings_shared_readonly",
+    "js.settings_shared_multi_readonly",
+    "js.sharing_saving",
+    "js.sharing_error_no_users",
+    "js.sharing_selected_count",
+    "js.sharing_badge_private",
+    "js.sharing_badge_org",
+    "js.sharing_badge_users",
+)
+
+
+def check_collection_sharing(client) -> None:
+    """Sharing a collection with the organisation or selected colleagues:
+    owner configuration on /collections/manage, non-owner read-only vs
+    contributor permissions, and read-only upload guards."""
+    import copy
+
+    from core import i18n
+
+    original = copy.deepcopy(COLLECTIONS)
+    try:
+        # 1. /collections creation form stays private-only (manage_only placement)
+        collections_html = client.get("/collections").text
+        new_form_html = collections_html.split('id="new-collection"')[1]
+        check(
+            "new collection form has no sharing fields (created private)",
+            'name="scope"' not in new_form_html
+            and 'name="usernames[]"' not in new_form_html
+            and 'href="/collections/manage?collection_name=user_col#collection-sharing"'
+            in collections_html
+            and ">Private · Share<" in collections_html,
+            new_form_html[:240],
+        )
+
+        # 2. Owner /collections/manage renders #collection-sharing with org users
+        manage_html = client.get("/collections/manage?collection_name=user_col").text
+        check(
+            "owner manage page renders collection sharing form and colleagues",
+            'id="collection-sharing"' in manage_html
+            and "data-sharing-form" in manage_html
+            and 'name="scope" value="private" checked' in manage_html
+            and 'name="scope" value="organisation"' in manage_html
+            and 'name="scope" value="users"' in manage_html
+            and 'name="permission" value="read" checked' in manage_html
+            and 'name="permission" value="write"' in manage_html
+            and 'name="usernames[]" value="anna_nowak"' in manage_html
+            and 'name="usernames[]" value="piotr_kowalski"' in manage_html
+            and 'name="usernames[]" value="user"' not in manage_html,
+            manage_html[:300],
+        )
+
+        # 3. Validation: scope=users without selected users fails before/at save
+        bad_users = client.post(
+            "/collections/manage/sharing",
+            data={
+                "collection_name": "user_col",
+                "scope": "users",
+                "permission": "read",
+            },
+            headers={"Accept": "application/json"},
+        )
+        check(
+            "sharing with selected users requires at least one username",
+            bad_users.status_code == 400
+            and bad_users.json().get("status") is False
+            and "Select at least one organisation user"
+            in bad_users.json().get("error", ""),
+            str(bad_users.text),
+        )
+
+        # 4. Share with entire organisation (read-only) via JSON endpoint
+        org_resp = client.post(
+            "/collections/manage/sharing",
+            data={
+                "collection_name": "user_col",
+                "scope": "organisation",
+                "permission": "read",
+            },
+            headers={"Accept": "application/json"},
+        )
+        org_json = org_resp.json()
+        sent_org = last_request("POST", "api/set_collection_sharing").get("body", {})
+        check(
+            "sharing with entire organisation saves via set_collection_sharing",
+            org_resp.status_code == 200
+            and org_json.get("status") is True
+            and org_json.get("sharing", {}).get("scope") == "organisation"
+            and org_json.get("sharing", {}).get("permission") == "read"
+            and sent_org.get("collection_name") == "user_col"
+            and sent_org.get("scope") == "organisation"
+            and sent_org.get("permission") == "read",
+            str(org_json),
+        )
+
+        # 5. Share with selected users (contributor write) via JSON endpoint
+        users_resp = client.post(
+            "/collections/manage/sharing",
+            data={
+                "collection_name": "user_col",
+                "scope": "users",
+                "permission": "write",
+                "usernames[]": ["anna_nowak"],
+            },
+            headers={"Accept": "application/json"},
+        )
+        users_json = users_resp.json()
+        cards_after = client.get("/collections").text
+        manage_after = client.get(
+            "/collections/manage?collection_name=user_col"
+        ).text
+        check(
+            "sharing with selected users updates collection card and preselects user",
+            users_resp.status_code == 200
+            and users_json.get("status") is True
+            and users_json.get("sharing", {}).get("shared_users") == ["anna_nowak"]
+            and users_json.get("sharing", {}).get("permission") == "write"
+            and "Shared (1) · can add content" in cards_after
+            and 'name="usernames[]" value="anna_nowak" checked' in manage_after
+            and 'name="permission" value="write" checked' in manage_after,
+            str(users_json),
+        )
+
+        # 6. HTML form fallback POST resets collection back to private
+        priv_resp = client.post(
+            "/collections/manage/sharing",
+            data={
+                "collection_name": "user_col",
+                "scope": "private",
+                "permission": "read",
+            },
+        )
+        check(
+            "HTML form POST to /collections/manage/sharing re-renders with alert",
+            priv_resp.status_code == 200
+            and "The collection is now private" in priv_resp.text
+            and 'name="scope" value="private" checked' in priv_resp.text,
+            priv_resp.text[:300],
+        )
+
+        # 7. Non-owner shared collections (read-only & contributor write)
+        COLLECTIONS.extend(
+            [
+                {
+                    "name": "jan_shared_ro",
+                    "display_name": "Raporty zarządu",
+                    "description": "Kolekcja udostępniona tylko do odczytu",
+                    "embedder": "embedder-a",
+                    "reranker": "reranker-a",
+                    "created_at": "2026-03-01T10:00:00Z",
+                    "owner": "jan_kowalski",
+                    "is_owner": False,
+                    "can_edit": False,
+                    "sharing": {
+                        "scope": "organisation",
+                        "shared_with_organisation": True,
+                        "shared_users": [],
+                        "shared_users_count": 0,
+                        "shared_groups": [],
+                        "permission": "read",
+                    },
+                    "documents": [("raport.pdf", True)],
+                },
+                {
+                    "name": "jan_shared_rw",
+                    "display_name": "Wspólna baza",
+                    "description": "Kolekcja współedytowana",
+                    "embedder": "embedder-a",
+                    "reranker": "reranker-a",
+                    "created_at": "2026-03-02T10:00:00Z",
+                    "owner": "jan_kowalski",
+                    "is_owner": False,
+                    "can_edit": True,
+                    "sharing": {
+                        "scope": "users",
+                        "shared_with_organisation": False,
+                        "shared_users": [],
+                        "shared_users_count": 2,
+                        "shared_groups": [],
+                        "permission": "write",
+                    },
+                    "documents": [("notatka.pdf", True)],
+                },
+            ]
+        )
+
+        shared_cards = client.get("/collections").text
+        check(
+            "shared collections show owner badge, hide delete, and gate upload",
+            "From: jan_kowalski · read-only" in shared_cards
+            and "From: jan_kowalski · can add content" in shared_cards
+            and 'value="jan_shared_ro"' not in shared_cards
+            and 'value="jan_shared_rw"' not in shared_cards
+            and 'href="/documents/upload?collection_name=jan_shared_rw"'
+            in shared_cards
+            and 'href="/documents/upload?collection_name=jan_shared_ro"'
+            not in shared_cards,
+            shared_cards[:400],
+        )
+
+        ro_manage = client.get(
+            "/collections/manage?collection_name=jan_shared_ro"
+        ).text
+        ro_manage_body = ro_manage.split('<div class="manage-layout">')[1]
+        check(
+            "read-only shared manage page hides owner actions and keeps preview",
+            "Shared collection" in ro_manage_body
+            and "jan_kowalski" in ro_manage_body
+            and "Read-only" in ro_manage_body
+            and "data-sharing-form" not in ro_manage_body
+            and "data-doc-select-all" not in ro_manage_body
+            and "data-doc-visibility" not in ro_manage_body
+            and "/collections/manage/delete-documents" not in ro_manage_body
+            and "/collections/manage/delete-texts" not in ro_manage_body
+            and 'action="/collections/delete"' not in ro_manage_body
+            and 'href="/documents/upload?collection_name=jan_shared_ro"'
+            not in ro_manage_body
+            and "/collections/documents/preview?collection_name=jan_shared_ro"
+            in ro_manage_body,
+            ro_manage_body[:400],
+        )
+
+        rw_manage = client.get(
+            "/collections/manage?collection_name=jan_shared_rw"
+        ).text
+        rw_manage_body = rw_manage.split('<div class="manage-layout">')[1]
+        check(
+            "contributor shared manage page offers add content without delete",
+            "Contributor (can add content)" in rw_manage_body
+            and 'href="/documents/upload?collection_name=jan_shared_rw"'
+            in rw_manage_body
+            and "data-sharing-form" not in rw_manage_body
+            and 'action="/collections/delete"' not in rw_manage_body,
+            rw_manage_body[:400],
+        )
+
+        ro_upload_get = client.get(
+            "/documents/upload?collection_name=jan_shared_ro"
+        ).text
+        check(
+            "upload page shows read-only notice for read-only shared collection",
+            "Collection shared as read-only" in ro_upload_get
+            and 'id="panel-add-files"' not in ro_upload_get,
+            ro_upload_get[:300],
+        )
+
+        ro_upload_post = client.post(
+            "/documents/upload",
+            data={
+                "collection_name": "jan_shared_ro",
+                "chunking_mode": "collection",
+            },
+            files=[("files[]", ("blocked.pdf", b"PDF", "application/pdf"))],
+        )
+        check(
+            "POST /documents/upload rejects read-only shared collection cleanly",
+            ro_upload_post.status_code == 200
+            and "read-only" in ro_upload_post.text.lower(),
+            ro_upload_post.text[:300],
+        )
+
+        ro_text_post = client.post(
+            "/collections/manage/add-text",
+            data={
+                "collection_name": "jan_shared_ro",
+                "text_content": "Nie powinno wejść",
+                "chunking_mode": "collection",
+            },
+        )
+        check(
+            "POST /collections/manage/add-text rejects read-only shared collection",
+            ro_text_post.status_code == 200
+            and "read-only" in ro_text_post.text.lower(),
+            ro_text_post.text[:300],
+        )
+
+        rw_upload_post = client.post(
+            "/documents/upload",
+            data={
+                "collection_name": "jan_shared_rw",
+                "chunking_mode": "collection",
+            },
+            files=[("files[]", ("allowed.pdf", b"PDF-OK", "application/pdf"))],
+        )
+        check(
+            "contributor can upload documents to write-shared collection",
+            rw_upload_post.status_code == 200
+            and "uploaded and indexed" in rw_upload_post.text,
+            rw_upload_post.text[:300],
+        )
+
+        non_owner_share = client.post(
+            "/collections/manage/sharing",
+            data={
+                "collection_name": "jan_shared_ro",
+                "scope": "private",
+                "permission": "read",
+            },
+            headers={"Accept": "application/json"},
+        )
+        check(
+            "non-owner cannot change sharing settings",
+            non_owner_share.status_code == 403
+            and non_owner_share.json().get("status") is False,
+            str(non_owner_share.text),
+        )
+
+        # 8. Search page carries is_owner=false in collection-settings-data
+        search_ro = client.get("/search?collection_name=jan_shared_ro").text
+        settings_blob = json.loads(
+            re.search(
+                r'id="collection-settings-data">([^<]+)</script>', search_ro
+            ).group(1)
+        )
+        check(
+            "collection-settings-data marks non-owned collections with is_owner=false",
+            settings_blob["collections"]["jan_shared_ro"]["is_owner"] is False
+            and settings_blob["collections"]["user_col"]["is_owner"] is True,
+            str(settings_blob["collections"].get("jan_shared_ro")),
+        )
+
+        # 9. Polish rendering of shared collections has zero UNTRANSLATED_KEY
+        client.get("/lang/pl")
+        try:
+            pl_collections = client.get("/collections").text
+            pl_manage_owner = client.get(
+                "/collections/manage?collection_name=user_col"
+            ).text
+            pl_manage_ro = client.get(
+                "/collections/manage?collection_name=jan_shared_ro"
+            ).text
+            pl_upload_ro = client.get(
+                "/documents/upload?collection_name=jan_shared_ro"
+            ).text
+            check(
+                "Polish sharing views render without UNTRANSLATED_KEY or inline styles",
+                all(
+                    "UNTRANSLATED_KEY" not in html and 'style="' not in html
+                    for html in (
+                        pl_collections,
+                        pl_manage_owner,
+                        pl_manage_ro,
+                        pl_upload_ro,
+                    )
+                )
+                and "Udostępnianie kolekcji" in pl_manage_owner
+                and "Kolekcja udostępniona" in pl_manage_ro
+                and "Kolekcja udostępniona tylko do odczytu" in pl_upload_ro,
+                "",
+            )
+        finally:
+            client.get("/lang/en")
+
+        # 10. Unauthenticated JSON request to /collections/manage/sharing -> 401
+        with TestClient(server.app) as anon:
+            anon_resp = anon.post(
+                "/collections/manage/sharing",
+                data={"collection_name": "user_col", "scope": "private"},
+                headers={"Accept": "application/json"},
+            )
+            check(
+                "sharing endpoint requires authentication",
+                anon_resp.status_code == 401
+                and anon_resp.json().get("login") is True,
+                str(anon_resp.status_code),
+            )
+
+        en, pl = i18n.catalog("en"), i18n.catalog("pl")
+        check(
+            "collection sharing texts exist in both languages",
+            all(
+                isinstance(en.get(key), str)
+                and en[key]
+                and isinstance(pl.get(key), str)
+                and pl[key]
+                and en[key] != pl[key]
+                for key in SHARING_KEYS
+            ),
+            str([key for key in SHARING_KEYS if key not in en or key not in pl]),
+        )
+    finally:
+        COLLECTIONS[:] = original
 
 
 def main() -> int:
@@ -3287,7 +3744,7 @@ def main() -> int:
             and "Moje dokumenty" in chat_multi_page.text
             and "Sztywny podział" in chat_multi_page.text
             and chat_multi_page.text.count('name="collection_names"') >= 2
-            and 'data-banner-meta hidden' in chat_multi_page.text,
+            and "data-banner-meta hidden" in chat_multi_page.text,
             chat_multi_page.text[:400],
         )
         ask_multi_res = client.post(
@@ -3326,8 +3783,12 @@ def main() -> int:
             == ["user_col", "user_strict"]
             and add_msg_req.get("body", {}).get("multi_collection_mode")
             == "per_collection",
-            str({"new_chat": new_chat_req.get("body"),
-                 "add_user_message": add_msg_req.get("body")})[:600],
+            str(
+                {
+                    "new_chat": new_chat_req.get("body"),
+                    "add_user_message": add_msg_req.get("body"),
+                }
+            )[:600],
         )
         chat_hist_multi = client.get(
             "/chat/history?collection_names=user_col&collection_names=user_strict"
@@ -3355,6 +3816,9 @@ def main() -> int:
 
         # --- Settings saved on a collection ---------------------------------- #
         check_collection_settings(client)
+
+        # --- Sharing a collection within the organisation -------------------- #
+        check_collection_sharing(client)
 
         response = client.get("/logout", follow_redirects=False)
         check(
