@@ -1,7 +1,7 @@
 """A mock of the semantic-search-engine backend for development and contract tests.
 
-Reproduces the paths, the `{status, body}` envelope and the response shapes from commit 58c0b8d
-for the endpoints the frontend uses. The document contents are fictitious. All requests land
+Reproduces the paths, the `{status, body}` envelope and the response shapes
+for single- and multi-collection chats. The document contents are fictitious. All requests land
 in `REQUEST_LOG`.
 
 Run: uvicorn tests.mock_backend.server:app --port 8271 (from the ui_lite directory)
@@ -25,6 +25,8 @@ _ids = itertools.count(100)
 RAD = "Raport – Analiza związku Aktu w sprawie AI z prawem krajowym.pdf"
 PRZ = "Przewodnik po AI dla administracji publicznej.pdf"
 ZAS = "Zasady informowania o wykorzystaniu systemów AI.pdf"
+HR_GUIDE = "Zespół HR sprawdza zasady używania AI podczas rekrutacji."
+LEGACY_HISTORY = False
 
 COLLECTIONS = [
     {
@@ -51,7 +53,7 @@ COLLECTIONS = [
 DOCUMENTS = {
     "regulacje_ai": [
         "Akt w sprawie sztucznej inteligencji.pdf",
-        PRZ,
+        {"name": PRZ, "id": 121},
         RAD,
         "Słownik pojęć AI.md",
         "Wytyczne zakupowe dla systemów AI.docx",
@@ -59,7 +61,7 @@ DOCUMENTS = {
     ],
     "polityki_hr": [
         "Regulamin pracy.pdf",
-        "Regulamin pracy zdalnej.docx",
+        {"name": PRZ, "id": 221},
         "Procedura delegacji zagranicznych.pdf",
     ],
 }
@@ -233,6 +235,13 @@ async def collections(request: Request):
     return ok({"collections": COLLECTIONS})
 
 
+def _document_rows(collection: str):
+    return [
+        row if isinstance(row, dict) else {"name": row}
+        for row in DOCUMENTS.get(collection, [])
+    ]
+
+
 @app.get("/api/documents")
 async def documents(request: Request):
     e = await log(request)
@@ -241,13 +250,7 @@ async def documents(request: Request):
     name = e["params"].get("collection_name")
     if name not in DOCUMENTS:
         return err(200, "e__data_404", "Collection not found")
-    return ok(
-        {
-            "documents": [
-                n if isinstance(n, dict) else {"name": n} for n in DOCUMENTS[name]
-            ]
-        }
-    )
+    return ok({"documents": _document_rows(name)})
 
 
 @app.get("/api/document_content")
@@ -256,16 +259,32 @@ async def document_content(request: Request):
     if not authorized(e):
         return err(401, "e__auth_401", "Unauthorized")
     p = e["params"]
-    name = p.get("document_name")
-    if name not in DOCUMENTS.get(p.get("collection_name"), []):
+    collection, name = p.get("collection_name"), p.get("document_name")
+    doc_id = p.get("document_id")
+    doc = next(
+        (
+            d
+            for d in _document_rows(collection)
+            if (
+                str(d.get("id")) == doc_id
+                if doc_id is not None
+                else d["name"] == name
+            )
+        ),
+        None,
+    )
+    if doc is None:
         return err(200, "e__data_405", "Document not found")
-    total = TOTAL_PAGES.get(name, 4)
+    name = doc["name"]
+    in_hr = collection == "polityki_hr"
+    total = 8 if in_hr else TOTAL_PAGES.get(name, 4)
+    contents = {2: HR_GUIDE} if in_hr and name == PRZ else PAGES.get(name, {})
     start, size = int(p.get("from_page") or 1), int(p.get("max_pages") or 200)
     numbers = list(range(start, min(total, start + size - 1) + 1))
     pages = [
         {
             "page": n,
-            "content": PAGES.get(name, {}).get(n, f"{name} – treść strony {n}."),
+            "content": contents.get(n, f"{collection} · {name} – treść strony {n}."),
             "chunks": 1,
         }
         for n in numbers
@@ -273,7 +292,7 @@ async def document_content(request: Request):
     truncated = numbers[-1] < total if numbers else False
     return ok(
         {
-            "document_id": 1,
+            "document_id": doc.get("id", 1),
             "document_name": name,
             "pages": pages,
             "content": "\n\n".join(x["content"] for x in pages),
@@ -298,8 +317,17 @@ async def new_chat(request: Request):
     e = await log(request)
     if not authorized(e):
         return err(401, "e__auth_401", "Unauthorized")
+    data = e["json"]
+    names = data.get("collection_names") or [data.get("collection_name")]
+    if any(name not in DOCUMENTS for name in names):
+        return err(403, "e__data_404", "Collection not found")
     chat_id = next(_ids)
-    CHATS[chat_id] = {"collection": e["json"].get("collection_name"), "messages": []}
+    CHATS[chat_id] = {
+        "collection_names": names,
+        "multi_collection_mode": data.get("multi_collection_mode", "global_limit"),
+        "search_options": data.get("search_options") or {},
+        "messages": [],
+    }
     return ok(
         {
             "chat": {
@@ -329,6 +357,66 @@ def _message(chat_id: int, role: str, text: str) -> dict[str, Any]:
     return m
 
 
+def _query_results(targets, search):
+    results = []
+    per_collection = search.get("collection_search_options") or {}
+    for name in targets:
+        allowed = per_collection.get(name, {}).get(
+            "documents", search.get("documents")
+        )
+        rows = {d["name"]: d for d in _document_rows(name)}
+        hits = (
+            RESULTS
+            if name == "regulacje_ai"
+            else [
+                {
+                    "document_name": PRZ,
+                    "page_number": 2,
+                    "text_str": HR_GUIDE,
+                    "score_normalized": 0.95,
+                },
+                {
+                    "document_name": "Regulamin pracy.pdf",
+                    "page_number": 1,
+                    "text_str": "Regulamin ustala zasady pracy.",
+                    "score_normalized": 0.90,
+                },
+            ]
+        )
+        display = next(
+            (c["display_name"] for c in COLLECTIONS if c["name"] == name), name
+        )
+        for hit in hits:
+            original = hit["document_name"]
+            if original not in rows or (allowed and original not in allowed):
+                continue
+            hit = {**hit, "document_id": rows[original].get("id")}
+            if len(targets) > 1:
+                hit.update(
+                    collection_name=name,
+                    collection_display_name=display,
+                    original_document_name=original,
+                    document_name=f"[{display}] {original}",
+                )
+            results.append(hit)
+    if search.get("multi_collection_mode") == "global_limit" and len(targets) > 1:
+        return sorted(results, key=lambda r: r["score_normalized"], reverse=True)[
+            : search.get("max_results", 50)
+        ]
+    return results
+
+
+def _merge_search(saved, current):
+    merged = {**saved, **current}
+    per_collection = {}
+    for options in (saved, current):
+        for name, entry in options.get("collection_search_options", {}).items():
+            per_collection.setdefault(name, {}).update(entry)
+    if per_collection:
+        merged["collection_search_options"] = per_collection
+    return merged
+
+
 @app.post("/api/add_user_message")
 async def add_user_message(request: Request):
     e = await log(request)
@@ -338,16 +426,37 @@ async def add_user_message(request: Request):
     chat_id = data.get("chat_id")
     if chat_id not in CHATS:
         return err(200, "e__chat_404", "Chat not found")
+    chat = CHATS[chat_id]
+    targets = data.get("collection_names") or (
+        [data["collection_name"]]
+        if data.get("collection_name")
+        else chat["collection_names"]
+    )
+    if any(name not in DOCUMENTS for name in targets):
+        return err(403, "e__data_404", "Collection not found")
     options = data.get("options") or {}
     if any(k not in options for k in REQUIRED_OPTIONS):
         return JSONResponse({"detail": "KeyError"}, status_code=500)
+    search = _merge_search(chat["search_options"], data.get("search_options") or {})
+    chat["search_options"] = search
+    query_options = {
+        **search,
+        "collection_names": targets,
+        "multi_collection_mode": data.get("multi_collection_mode")
+        or chat["multi_collection_mode"],
+    }
+    if len(targets) == 1:
+        # The engine resolves the per-collection entry into a flat search for one target.
+        entry = query_options.pop("collection_search_options", {}).get(
+            targets[0], {}
+        )
+        query_options.update(entry)
     question = data.get("user_message", "")
-    _message(chat_id, "user", question)
-    allowed = (data.get("search_options") or {}).get("documents")
+    user = _message(chat_id, "user", question)
     results = (
         []
         if any(k in question.lower() for k in ("licencj", "licence"))
-        else [r for r in RESULTS if not allowed or r["document_name"] in allowed]
+        else _query_results(targets, query_options)
     )
     prompt = (data.get("system_prompt") or "").lower()
     fmt = (
@@ -355,38 +464,52 @@ async def add_user_message(request: Request):
         if "markdown table" in prompt
         else "brief" if "answer briefly" in prompt else "bullets"
     )
+    citations = []
     if results:
-        text = ANSWERS[fmt]
-        state = [
-            {
-                "id": next(_ids),
-                "content_supervisor_state": None,
-                "rag_message_state": {
-                    "id": next(_ids),
-                    "sse_response": {
-                        "id": next(_ids),
-                        "detailed_results_json": {
-                            str(i): r for i, r in enumerate(results)
-                        },
-                        "general_stats_json": {
-                            r["document_name"]: {} for r in results
-                        },
-                    },
-                    "sse_answer": {"id": next(_ids), "generated_answer": text},
-                },
-            }
-        ]
+        if options.get("system_prompt_with_enumerated_documents"):
+            citations = [{**r, "n": i} for i, r in enumerate(results, 1)]
+            text = "\n".join(f"- {c['text_str']} [{c['n']}]" for c in citations)
+        elif targets == ["regulacje_ai"]:
+            text = ANSWERS[fmt]
+        else:
+            text = "\n".join(
+                f"- {r['text_str']} [{r['document_name']}]" for r in results
+            )
     else:
         text = (
             "Ceny licencji zależą zwykle od liczby użytkowników i zakresu wdrożenia."
         )
-        state = None
-    _message(chat_id, "assistant", text)
+    state = {
+        "id": next(_ids),
+        "content_supervisor_state": None,
+        "rag_message_state": {
+            "id": next(_ids),
+            "contains_query": True,
+            "sse_query": {"query_options": query_options},
+            "sse_response": {
+                "id": next(_ids),
+                "detailed_results_json": {str(i): r for i, r in enumerate(results)},
+                "general_stats_json": {r["document_name"]: {} for r in results},
+            },
+            "sse_answer": (
+                {
+                    "id": next(_ids),
+                    "generated_answer": text,
+                    "generative_qa_result_json": {"citations": citations},
+                }
+                if results
+                else None
+            ),
+        },
+    }
+    assistant = _message(chat_id, "assistant", text)
+    user["state"] = assistant["state"] = state
     return ok(
         {
             "generation_time": 12.4,
-            "history": CHATS[chat_id]["messages"],
-            "last_state": state,
+            "history": chat["messages"],
+            "last_state": [state],
+            "citations": citations,
             "generated_assistant_message": text,
         }
     )
@@ -397,18 +520,26 @@ async def chats(request: Request):
     e = await log(request)
     if not authorized(e):
         return err(401, "e__auth_401", "Unauthorized")
-    return ok(
-        {
-            "history": [
-                {
-                    "chat_id": cid,
-                    "is_read_only": False,
-                    "chat_history": c["messages"],
-                }
-                for cid, c in CHATS.items()
-            ]
+    rows = []
+    for cid, chat in CHATS.items():
+        row = {
+            "chat_id": cid,
+            "is_read_only": False,
+            "chat_history": chat["messages"],
         }
-    )
+        if LEGACY_HISTORY:
+            row["chat_history"] = [
+                {k: v for k, v in message.items() if k != "state"}
+                for message in chat["messages"]
+            ]
+        else:
+            row.update(
+                collection_name=chat["collection_names"][0],
+                collection_names=chat["collection_names"],
+                multi_collection_mode=chat["multi_collection_mode"],
+            )
+        rows.append(row)
+    return ok({"history": rows})
 
 
 @app.post("/api/rate_generative_answer")
