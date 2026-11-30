@@ -6,6 +6,7 @@ a real (headless) Chromium against the mocked SSE backend: switching the
 collection loads its saved settings, a change is reported as unsaved, the
 button saves the panel (in several collections after a confirmation), the
 address and the reload keep the selection, and a refusal of the engine is shown.
+It also checks the category and document pickers in Search and Chat.
 
 It is optional - Playwright is not a dependency of the UI:
 
@@ -125,6 +126,26 @@ def toggle(page, name):
 
 def settle(page, ms=400):
     page.wait_for_timeout(ms)
+
+
+def wait_for_filters(page, document="a.pdf"):
+    page.locator(f'select[name="documents"] option[value="{document}"]').wait_for(
+        state="attached"
+    )
+    page.locator("[data-filter-collections]:not([aria-busy])").wait_for(
+        state="attached"
+    )
+
+
+def options(page, name):
+    return page.locator(f'select[name="{name}"] option').evaluate_all(
+        "opts => opts.map(option => option.value)"
+    )
+
+
+def pick_filter(page, name, value):
+    page.locator('[data-group="filters"]').evaluate("group => group.open = true")
+    page.locator(f'select[name="{name}"] + .picker [data-value="{value}"]').click()
 
 
 with sync_playwright() as pw:
@@ -264,7 +285,7 @@ with sync_playwright() as pw:
         and state["min_similarity"] == "0.35"
         and state["hybrid_search"] is True
         and state["rerank_results"] is True
-        and state["catsDisabled"] is True
+        and state["catsDisabled"] is False
         and "merged" in state["status"]
         and state["button"] == "Save in 2 collections",
         state,
@@ -274,6 +295,32 @@ with sync_playwright() as pw:
         state["scopeHidden"] is False
         and state["scope"] == ["Instrukcje: 1 category"],
         state,
+    )
+
+    check(
+        "Search pickers show categories and documents from both collections",
+        options(page, "categories") == ["a", "b", "c", "manuals"]
+        and options(page, "documents") == ["a.pdf", "b.pdf", "manual.pdf"],
+    )
+    toggle(page, "user_manuals")
+    wait_for_filters(page)
+    check(
+        "removing a secondary collection removes its filter options",
+        panel(page)["primary"] == "user_col"
+        and options(page, "categories") == ["a", "b", "c"]
+        and options(page, "documents") == ["a.pdf", "b.pdf"],
+    )
+    # Add the secondary collection using the bulk action on the filtered list.
+    page.fill("[data-coll-filter]", "Instrukcje")
+    page.click("[data-coll-select-all]")
+    page.fill("[data-coll-filter]", "")
+    wait_for_filters(page, "manual.pdf")
+    pick_filter(page, "categories", "manuals")
+    pick_filter(page, "documents", "manual.pdf")
+    check(
+        "adding a secondary collection without changing the primary makes its filters selectable",
+        panel(page)["primary"] == "user_col"
+        and panel(page)["categories"] == ["manuals"],
     )
 
     # 7. Saving in two collections asks first
@@ -295,9 +342,12 @@ with sync_playwright() as pw:
         "both collections got the settings, their filters stayed",
         user_col["metadata_json"]["default_search_options"]["max_results"] == 20
         and "categories" not in user_col["metadata_json"]["default_search_options"]
+        and "documents" not in user_col["metadata_json"]["default_search_options"]
         and manuals["metadata_json"]["default_search_options"]["categories"]
-        == ["b"],
-        user_col["metadata_json"],
+        == saved_search["categories"]
+        and manuals["metadata_json"]["default_search_options"]["documents"]
+        == saved_search["documents"],
+        (user_col["metadata_json"], manuals["metadata_json"]),
     )
 
     # 8. The remembered panel comes back after a reload (same selection)
@@ -312,7 +362,12 @@ with sync_playwright() as pw:
     check(
         "a reload keeps the selection and its panel",
         sorted(state["checked"]) == ["user_col", "user_manuals"]
-        and state["results_count"] == "20",
+        and state["results_count"] == "20"
+        and state["categories"] == ["manuals"]
+        and page.locator('select[name="documents"] option:checked').get_attribute(
+            "value"
+        )
+        == "manual.pdf",
         state,
     )
 
@@ -338,6 +393,74 @@ with sync_playwright() as pw:
         and state["results_count"] == "20"
         and "Settings saved in “Instrukcje”" in state["status"],
         state,
+    )
+
+    # No form has been submitted for this selection. The server remembers
+    # user_col + user_manuals; the browser must fetch options for the actual
+    # user_col + user_strict selection even though the primary is unchanged.
+    page.goto(f"{BASE}/chat?collection_name=user_col")
+    toggle(page, "user_strict")
+    wait_for_filters(page, "strict.pdf")
+    pick_filter(page, "categories", "strict")
+    pick_filter(page, "documents", "strict.pdf")
+    page.reload()
+    wait_for_filters(page, "strict.pdf")
+    check(
+        "Chat reload restores secondary collection filters from browser storage",
+        panel(page)["checked"] == ["user_col", "user_strict"]
+        and panel(page)["categories"] == ["strict"]
+        and options(page, "categories") == ["a", "b", "c", "strict"]
+        and options(page, "documents") == ["a.pdf", "b.pdf", "strict.pdf"],
+    )
+    page.fill("[data-chat-input]", "Pytanie o wybrane dokumenty")
+    with page.expect_response(
+        lambda response: response.url.endswith("/chat/ask")
+    ) as ask:
+        page.click("[data-chat-send]")
+    sent = next(
+        req["body"]
+        for req in reversed(mock.REQUEST_LOG)
+        if req["path"].endswith("/add_user_message")
+    )
+    check(
+        "Chat submits the chosen options from the secondary collection",
+        ask.value.json().get("status") is True
+        and sent.get("search_options", {}).get("categories") == ["strict"]
+        and sent.get("search_options", {}).get("documents") == ["strict.pdf"],
+        sent,
+    )
+
+    # Simulate an old request that resolves late, even after being aborted.
+    page.evaluate(
+        """() => {
+      const fetchOptions = window.fetch;
+      window.fetch = (url, options) => {
+        if (url.startsWith('/api/options?') && url.includes('user_manuals')) {
+          return new Promise(resolve => {
+            window.releaseOldOptions = () => resolve(new Response(JSON.stringify({
+              status: true, body: {categories: ['manuals'], documents: ['manual.pdf']}
+            })));
+          });
+        }
+        return fetchOptions(url, options);
+      };
+    }"""
+    )
+    toggle(page, "user_manuals")
+    page.wait_for_function("() => typeof window.releaseOldOptions === 'function'")
+    toggle(page, "user_manuals")
+    wait_for_filters(page, "strict.pdf")
+    page.evaluate("() => window.releaseOldOptions()")
+    settle(page, 100)
+    check(
+        "a stale response after a secondary collection change is ignored",
+        options(page, "categories") == ["a", "b", "c", "strict"]
+        and options(page, "documents") == ["a.pdf", "b.pdf", "strict.pdf"],
+    )
+    page.click("[data-coll-clear]")
+    check(
+        "clearing the collection selection empties both filter pickers",
+        not options(page, "categories") and not options(page, "documents"),
     )
 
     # 11. A refused saving shows the error of the engine
