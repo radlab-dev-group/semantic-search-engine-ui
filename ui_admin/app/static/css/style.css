@@ -2298,6 +2298,29 @@ input[type="range"]::-moz-range-thumb {
   font-family: var(--font-mono);
 }
 
+.upload-metadata {
+  margin-top: var(--space-4);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border);
+}
+
+.upload-metadata__picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.upload-metadata input[type="file"] {
+  max-width: 100%;
+  color: var(--text);
+}
+
+.upload-metadata > .muted {
+  margin: var(--space-2) 0 0;
+  font-size: 0.82rem;
+}
+
 .file-queue {
   margin-top: var(--space-3);
   display: flex;

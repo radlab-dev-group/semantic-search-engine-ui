@@ -1931,6 +1931,25 @@ function initDropzone() {
   });
 }
 
+function initMetadataFileInput() {
+  const input = document.getElementById("file_metadata_file");
+  const clear = document.querySelector("[data-metadata-clear]");
+  if (!input || !clear) return;
+
+  const sync = () => { clear.hidden = !input.files?.length; };
+  input.addEventListener("change", () => {
+    input.removeAttribute("aria-invalid");
+    sync();
+  });
+  clear.addEventListener("click", () => {
+    input.value = "";
+    sync();
+    input.focus();
+  });
+  window.addEventListener("pageshow", sync);
+  sync();
+}
+
 /* ------------------------------------------------------ chunking preview */
 // Visualises the chunk/overlap ratio chosen with the indexing sliders.
 // One preview per form ("Upload files" and "Paste text" each have their own)
@@ -4533,6 +4552,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initCollectionFilter();
   initCollectionIndexing();
   initDropzone();
+  initMetadataFileInput();
   initChunkPreview();
   initChunkingMode();
   initCollectionChunking();
