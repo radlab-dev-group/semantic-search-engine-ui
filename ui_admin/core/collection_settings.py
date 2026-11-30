@@ -284,6 +284,7 @@ def settings_data(rows, generative_models=None) -> dict | None:
         generation = row.get("generation_profile") or {}
         collections[row["name"]] = {
             "label": row.get("display_name") or row["name"],
+            "is_owner": bool(row.get("is_owner", True)),
             "saved": has_saved_settings(search, generation),
             "fields": fields_from_profiles(search, generation, defaults),
         }

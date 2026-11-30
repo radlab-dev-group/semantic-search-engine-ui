@@ -247,6 +247,16 @@ class SemanticSearchEngineAPI(BaseApiInterface):
                     "set_collection_options", "api/set_collection_options"
                 )
             )
+            self.organisation_users = (
+                api_config.semantic_search_engine_endpoints.get(
+                    "organisation_users", "api/organisation_users"
+                )
+            )
+            self.set_collection_sharing = (
+                api_config.semantic_search_engine_endpoints.get(
+                    "set_collection_sharing", "api/set_collection_sharing"
+                )
+            )
 
     def __init__(self, config_path: str = "configs/ui-configuration.json"):
         self._api_config = ApiConfiguration(config_path=config_path)
@@ -793,6 +803,47 @@ class SemanticSearchEngineAPI(BaseApiInterface):
             json_data=payload,
         )
         return response
+
+    def list_organisation_users(self, token: str, lang: str | None = None):
+        """List active users of the caller's organisation."""
+        params = {"lang": lang} if lang else None
+        return self.general_call_get(
+            token=token,
+            api_call_url=self._api_host,
+            api_function=self._engine_ep.organisation_users,
+            params=params,
+            data=None,
+        )
+
+    def set_collection_sharing(
+        self,
+        token: str,
+        collection_name: str,
+        scope: str,
+        permission: str | None = None,
+        usernames: list[str] | None = None,
+        lang: str | None = None,
+    ):
+        """Update sharing scope and permission of a collection."""
+        payload: dict = {
+            "collection_name": collection_name,
+            "scope": scope,
+        }
+        if permission:
+            payload["permission"] = permission
+        if usernames is not None:
+            payload["usernames[]"] = [
+                str(u).strip() for u in usernames if str(u).strip()
+            ]
+        if lang:
+            payload["lang"] = lang
+        return self.general_call_post(
+            token=token,
+            api_call_url=self._api_host,
+            api_function=self._engine_ep.set_collection_sharing,
+            params=None,
+            json_data=payload,
+        )
 
     @staticmethod
     def _prepare_files_to_upload(files_to_upload: list) -> list:
