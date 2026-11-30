@@ -82,3 +82,78 @@ def test_extract_results_accepts_dict_of_index_and_reads_answer_id():
 
 def test_extract_results_without_rag_state():
     assert extract_results({"last_state": None}) == ([], None, False)
+
+
+def test_numbered_sources_keep_engine_numbers_and_distinguish_collections():
+    citations = [
+        {
+            "n": 8,
+            "document_name": f"[Beta] {A}",
+            "original_document_name": A,
+            "document_id": 20,
+            "collection_name": "beta",
+            "page_number": 2,
+            "text_str": "Beta passage.",
+        },
+        {
+            "n": 4,
+            "document_name": f"[Alpha] {A}",
+            "original_document_name": A,
+            "document_id": 10,
+            "collection_name": "alpha",
+            "page_number": 12,
+            "text_str": "Alpha passage.",
+        },
+        {
+            "n": 5,
+            "document_name": f"[Alpha] {A}",
+            "original_document_name": A,
+            "document_id": 10,
+            "collection_name": "alpha",
+            "page_number": 14,
+            "text_str": "Next passage.",
+        },
+    ]
+    text = "Two collections [8][4]. Another page [5]. No match [17]."
+    out = build_answer(text, frags(), citations)
+    assert out["plain"] == text
+    assert out["cited"] and not out["approx"]
+    assert 'class="fn" data-fn="8"' in out["html"]
+    assert "[17]" in out["html"] and 'data-fn="17"' not in out["html"]
+    assert [
+        (g["name"], g["collection_name"], g["numbers"]) for g in out["groups"]
+    ] == [(A, "alpha", [4, 5]), (A, "beta", [8])]
+    assert out["citations"]["5"]["page"] == 14
+    assert out["citations"]["5"]["quote"] == "Next passage."
+    assert out["citations"]["8"]["document_id"] == 20
+
+
+def test_numbered_buttons_only_in_markdown_prose():
+    citations = [
+        {
+            "n": 1,
+            "document_name": 'Report "Q".pdf',
+            "collection_display_name": '<Test "Collection">',
+        }
+    ]
+    out = build_answer(
+        '`[1]` [See "[1]"](https://example.org) \\[1] <span>\n\n'
+        "| claim | source |\n|---|---|\n| Text | [1] |",
+        [],
+        citations,
+    )
+    assert out["html"].count('data-fn="1"') == 1
+    assert "<code>[1]</code>" in out["html"] and "<table>" in out["html"]
+    assert (
+        "<span>" not in out["html"]
+        and "&lt;Test &quot;Collection&quot;&gt;" in out["html"]
+    )
+
+
+def test_unqualified_duplicate_legacy_name_is_not_linked_to_an_arbitrary_collection():
+    rows = [
+        Fragment(A, 1, "Alpha", "", "", 0.5, collection_name="alpha"),
+        Fragment(A, 2, "Beta", "", "", 0.8, collection_name="beta"),
+    ]
+    out = build_answer(f"Result [{A}].", rows)
+    assert not out["cited"] and out["documents_used"] == 2
