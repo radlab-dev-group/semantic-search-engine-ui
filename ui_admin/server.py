@@ -330,6 +330,45 @@ def chunking_error(result) -> dict | None:
     return None
 
 
+READ_ONLY_ERROR_CODES = frozenset({"000008_DATA", "COLLECTION_READ_ONLY"})
+SHARING_ERROR_CODES = {
+    "000009_DATA": "no_users",
+    "NO_SHARED_USERS": "no_users",
+    "000010_DATA": "user_not_found",
+    "SHARED_USER_NOT_FOUND": "user_not_found",
+    "000002___chat": "not_owner",
+    "COLLECTION_NOT_FOUND": "not_owner",
+}
+
+
+def is_read_only_error(result) -> bool:
+    """True when the engine refused indexing on a read-only shared collection."""
+    if not isinstance(result, dict):
+        return False
+    for error in result.get("errors") or []:
+        if not isinstance(error, dict):
+            continue
+        raw = str(error.get("error_code") or error.get("code") or "").strip()
+        if raw in READ_ONLY_ERROR_CODES:
+            return True
+    return False
+
+
+def sharing_error_info(result) -> dict | None:
+    """Mapped sharing error ``{"code": ..., "message": ...}`` from engine reply."""
+    if not isinstance(result, dict):
+        return None
+    for error in result.get("errors") or []:
+        if not isinstance(error, dict):
+            continue
+        raw = str(error.get("error_code") or error.get("code") or "").strip()
+        mapped = SHARING_ERROR_CODES.get(raw)
+        if mapped:
+            msg = str(error.get("message") or error.get("msg") or "").strip()
+            return {"code": mapped, "message": msg}
+    return None
+
+
 def parse_indexing_options(form: FormData) -> dict:
     """indexing_options of the engine, the same for uploaded files and texts.
 
@@ -541,7 +580,85 @@ def collection_row(entry) -> dict | None:
         **collection_models(entry),
         # search / RAG settings saved on the collection (set_collection_options)
         **collection_profiles(entry),
+        # ownership and organisation/user sharing state
+        **collection_sharing(entry),
     }
+
+
+def collection_sharing(entry: dict) -> dict:
+    """Ownership, write access and sharing state reported by ``GET collections``."""
+    raw_is_owner = entry.get("is_owner")
+    is_owner = bool(raw_is_owner) if isinstance(raw_is_owner, bool) else True
+    raw_can_edit = entry.get("can_edit")
+    can_edit = bool(raw_can_edit) if isinstance(raw_can_edit, bool) else is_owner
+    owner = str(entry.get("owner") or "").strip()
+
+    raw_sharing = entry.get("sharing")
+    sharing_dict = raw_sharing if isinstance(raw_sharing, dict) else {}
+    shared_users = [
+        str(u).strip()
+        for u in (sharing_dict.get("shared_users") or [])
+        if isinstance(u, str) and str(u).strip()
+    ]
+    shared_groups = [
+        str(g).strip()
+        for g in (sharing_dict.get("shared_groups") or [])
+        if isinstance(g, str) and str(g).strip()
+    ]
+    scope = str(sharing_dict.get("scope") or "private").strip()
+    if scope not in ("private", "organisation", "users", "groups"):
+        scope = "private"
+    permission = str(sharing_dict.get("permission") or "read").strip()
+    if permission not in ("read", "write"):
+        permission = "read"
+    raw_count = as_int(sharing_dict.get("shared_users_count"))
+    return {
+        "owner": owner,
+        "is_owner": is_owner,
+        "can_edit": True if is_owner else can_edit,
+        "sharing": {
+            "scope": scope,
+            "shared_with_organisation": bool(
+                sharing_dict.get("shared_with_organisation")
+            )
+            or scope == "organisation",
+            "shared_users": shared_users,
+            "shared_users_count": (
+                len(shared_users) if raw_count is None else max(0, raw_count)
+            ),
+            "shared_groups": shared_groups,
+            "permission": permission,
+        },
+    }
+
+
+def fetch_organisation_users(token: str, lang: str = "pl") -> list[dict]:
+    """Colleagues in the caller's organisation for the sharing user picker."""
+    try:
+        result = sse_api_engine.list_organisation_users(token=token, lang=lang)
+    except Exception:
+        return []
+    if not isinstance(result, dict) or not result.get("status"):
+        return []
+    body = result.get("body") if isinstance(result.get("body"), dict) else {}
+    current_user = str(body.get("current_user") or "").strip()
+    colleagues = []
+    for entry in body.get("users") or []:
+        if not isinstance(entry, dict):
+            continue
+        username = str(entry.get("username") or "").strip()
+        if not username or entry.get("is_self") or username == current_user:
+            continue
+        display_name = str(entry.get("display_name") or "").strip() or username
+        email = str(entry.get("email") or "").strip()
+        colleagues.append(
+            {
+                "username": username,
+                "display_name": display_name,
+                "email": email if email and email != username else "",
+            }
+        )
+    return colleagues
 
 
 def collection_profiles(entry: dict) -> dict:
@@ -552,12 +669,15 @@ def collection_profiles(entry: dict) -> dict:
     are filled with the defaults of the engine, so they are only the sign
     that the engine keeps settings on its collections at all.
     """
-    search, generation = collection_settings.saved_profiles(entry.get("metadata_json"))
+    search, generation = collection_settings.saved_profiles(
+        entry.get("metadata_json")
+    )
     return {
         "search_profile": search,
         "generation_profile": generation,
         "profiles_supported": (
-            "default_search_options" in entry or "default_generation_options" in entry
+            "default_search_options" in entry
+            or "default_generation_options" in entry
         ),
     }
 
@@ -1295,7 +1415,9 @@ def fetch_chat_history(
     if collection_name and not selected_names:
         selected_names = [str(collection_name)]
     if selected_names:
-        rows = [row for row in rows if _chat_matches_collections(row, selected_names)]
+        rows = [
+            row for row in rows if _chat_matches_collections(row, selected_names)
+        ]
     # newest first: ISO timestamps sort lexicographically, ids break ties
     rows.sort(key=lambda row: row["sort_key"], reverse=True)
     return rows[:HISTORY_LIMIT]
@@ -1542,6 +1664,15 @@ def render_kb_page(
         # The indexing forms show what the collection splits its texts with;
         # a collection without a declaration uses the defaults of the engine
         context["chunking_defaults"] = fetch_chunking_defaults(token)
+    elif name == "manage_collection.html":
+        active = context.get("active_coll_info")
+        if active and active.get("is_owner", True):
+            context.setdefault(
+                "organisation_users",
+                fetch_organisation_users(token, lang=translator(request).lang),
+            )
+        else:
+            context.setdefault("organisation_users", [])
     return render_page(request, name, **{**context, **extra})
 
 
@@ -1758,6 +1889,143 @@ def manage_collection_page(request: Request):
     )
 
 
+def _sharing_summary_message(t, sharing: dict) -> str:
+    scope = str(sharing.get("scope") or "private")
+    perm = str(sharing.get("permission") or "read")
+    perm_label = (
+        t("sharing.perm_write_short")
+        if perm == "write"
+        else t("sharing.perm_read_short")
+    )
+    if scope == "organisation":
+        return t("sharing.saved_organisation", permission=perm_label)
+    if scope == "users":
+        count = int(
+            sharing.get("shared_users_count")
+            or len(sharing.get("shared_users") or [])
+        )
+        return t(
+            "sharing.saved_users",
+            users=t.plural("sharing.users_count", count),
+            permission=perm_label,
+        )
+    return t("sharing.saved_private")
+
+
+@app.post("/collections/manage/sharing", include_in_schema=False)
+def manage_sharing_submit(request: Request, form: FormData = Depends(parsed_form)):
+    """Configure collection sharing (private / whole organisation / selected users)."""
+    wants_json = "application/json" in request.headers.get("accept", "")
+    redirect = require_login(request)
+    if redirect is not None:
+        if wants_json:
+            return JSONResponse({"status": False, "login": True}, status_code=401)
+        return redirect
+
+    token = get_token(request)
+    t = translator(request)
+    collection_name = (form.get("collection_name") or "").strip()
+    if not collection_name:
+        if wants_json:
+            return JSONResponse(
+                {"status": False, "error": t("sharing.error_save")}, status_code=400
+            )
+        return RedirectResponse(url="/collections/manage", status_code=303)
+
+    scope = (form.get("scope") or "private").strip()
+    if scope not in ("private", "organisation", "users"):
+        scope = "private"
+    permission = (form.get("permission") or "read").strip()
+    if permission not in ("read", "write"):
+        permission = "read"
+
+    usernames: list[str] = []
+    for key in ("usernames[]", "usernames"):
+        for raw_u in form.getlist(key):
+            cleaned = str(raw_u or "").strip()
+            if cleaned and cleaned not in usernames:
+                usernames.append(cleaned)
+
+    draft = {
+        "scope": scope,
+        "permission": permission,
+        "shared_users": usernames,
+    }
+
+    if scope == "users" and not usernames:
+        msg = t("sharing.error_no_users")
+        if wants_json:
+            return JSONResponse(
+                {"status": False, "code": "no_users", "error": msg},
+                status_code=400,
+            )
+        return render_kb_page(
+            request,
+            "manage_collection.html",
+            collection_name,
+            error=msg,
+            sharing_error=msg,
+            sharing_draft=draft,
+        )
+
+    result = sse_api_engine.set_collection_sharing(
+        token=token,
+        collection_name=collection_name,
+        scope=scope,
+        permission=permission,
+        usernames=usernames if scope == "users" else [],
+        lang=t.lang,
+    )
+    ok = isinstance(result, dict) and bool(result.get("status"))
+    if not ok:
+        problem = sharing_error_info(result)
+        if problem is not None:
+            key_map = {
+                "no_users": "sharing.error_no_users",
+                "user_not_found": "sharing.error_user_not_found",
+                "not_owner": "sharing.error_not_owner",
+            }
+            msg = problem["message"] or t(
+                key_map.get(problem["code"], "sharing.error_save")
+            )
+            http_status = 403 if problem["code"] == "not_owner" else 400
+        else:
+            msg = t("sharing.error_save")
+            http_status = 400
+        if wants_json:
+            return JSONResponse(
+                {"status": False, "error": msg}, status_code=http_status
+            )
+        return render_kb_page(
+            request,
+            "manage_collection.html",
+            collection_name,
+            error=msg,
+            sharing_error=msg,
+            sharing_draft=draft,
+        )
+
+    body = result.get("body") if isinstance(result.get("body"), dict) else {}
+    updated_sharing = collection_sharing(
+        {"is_owner": True, "sharing": body.get("sharing")}
+    )["sharing"]
+    summary = _sharing_summary_message(t, updated_sharing)
+    if wants_json:
+        return JSONResponse(
+            {
+                "status": True,
+                "message": summary,
+                "sharing": updated_sharing,
+            }
+        )
+    return render_kb_page(
+        request,
+        "manage_collection.html",
+        collection_name,
+        success=summary,
+    )
+
+
 @app.get("/collections/documents/preview", include_in_schema=False)
 def document_preview_page(request: Request):
     """The whole text of one document, opened in a new window from a row of the
@@ -1860,6 +2128,14 @@ def manage_add_text_submit(request: Request, form: FormData = Depends(parsed_for
         lang=t.lang,
     )
     if not result.get("status"):
+        if is_read_only_error(result):
+            return render_kb_page(
+                request,
+                "upload_documents.html",
+                collection_name,
+                add_method="text",
+                error=t("sharing.read_only_upload_error"),
+            )
         problem = chunking_error(result)
         if problem is not None:
             # Back to the text form with the typed text and the refused
@@ -2160,6 +2436,11 @@ def upload_documents_submit(request: Request, form: FormData = Depends(parsed_fo
         lang=t.lang,
     )
     if upload_response is None or upload_response.get("status") is False:
+        if is_read_only_error(upload_response):
+            return page(
+                add_method="files",
+                error=t("sharing.read_only_upload_error"),
+            )
         problem = chunking_error(upload_response)
         if problem is not None:
             return page(
@@ -2226,10 +2507,9 @@ def search_page(request: Request):
     selected_collections = list(dict.fromkeys(selected_collections))
     collection_name = selected_collections[0] if selected_collections else ""
 
-    multi_collection_mode = (
-        request.query_params.get("multi_collection_mode")
-        or params.value("multi_collection_mode", "global_limit")
-    )
+    multi_collection_mode = request.query_params.get(
+        "multi_collection_mode"
+    ) or params.value("multi_collection_mode", "global_limit")
     if multi_collection_mode not in MULTI_COLLECTION_MODES:
         multi_collection_mode = "global_limit"
 
@@ -2414,9 +2694,7 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
     token = get_token(request)
     t = translator(request)
     raw_coll_names = form.getlist("collection_names")
-    collection_names = [
-        str(c).strip() for c in raw_coll_names if str(c).strip()
-    ]
+    collection_names = [str(c).strip() for c in raw_coll_names if str(c).strip()]
     collection_name = str(form.get("collection_name", "") or "").strip()
     if not collection_names and collection_name:
         collection_names = [collection_name]
@@ -2795,10 +3073,9 @@ def chat_page(request: Request):
         return redirect
 
     params = get_search_params(request)
-    query_coll = (
-        request.query_params.get("collection_name")
-        or request.query_params.get("collection")
-    )
+    query_coll = request.query_params.get(
+        "collection_name"
+    ) or request.query_params.get("collection")
     explicit_colls = [
         str(value).strip()
         for value in request.query_params.getlist("collection_names")
@@ -2831,12 +3108,11 @@ def chat_page(request: Request):
     selected_collections = list(dict.fromkeys(selected_collections))
     collection_name = selected_collections[0] if selected_collections else ""
 
-    multi_collection_mode = (
-        request.query_params.get("multi_collection_mode")
-        or params.value(
-            "multi_collection_mode",
-            (chat_obj or {}).get("multi_collection_mode") or "global_limit",
-        )
+    multi_collection_mode = request.query_params.get(
+        "multi_collection_mode"
+    ) or params.value(
+        "multi_collection_mode",
+        (chat_obj or {}).get("multi_collection_mode") or "global_limit",
     )
     if multi_collection_mode not in MULTI_COLLECTION_MODES:
         multi_collection_mode = "global_limit"
@@ -3091,7 +3367,9 @@ async def chat_ask(request: Request):
     if chat_id:
         chat_obj = fetch_chat_by_id(token, chat_id)
         if chat_obj:
-            saved_names = clean_collection_names(chat_obj.get("collection_names"), "")
+            saved_names = clean_collection_names(
+                chat_obj.get("collection_names"), ""
+            )
             if not saved_names and chat_obj.get("collection_name"):
                 saved_names = [str(chat_obj["collection_name"])]
             if collection_names and saved_names != collection_names:
@@ -3322,7 +3600,9 @@ def engine_error_text(result, fallback: str) -> str:
         for error in errors if isinstance(errors, list) else []:
             if isinstance(error, dict):
                 message = str(error.get("message") or error.get("msg") or "").strip()
-                code = str(error.get("error_code") or error.get("code") or "").strip()
+                code = str(
+                    error.get("error_code") or error.get("code") or ""
+                ).strip()
                 text = f"{message} ({code})" if message and code else message or code
             else:
                 text = str(error).strip()
@@ -3340,7 +3620,9 @@ COLLECTION_NOT_OWNED_CODES = {"000002___chat", "COLLECTION_NOT_FOUND"}
 
 
 @app.post("/collections/settings", include_in_schema=False)
-def collection_settings_submit(request: Request, form: FormData = Depends(parsed_form)):
+def collection_settings_submit(
+    request: Request, form: FormData = Depends(parsed_form)
+):
     """Save the parameters panel as the settings of the chosen collection(s).
 
     ``app.js`` posts the form of the panel and gets JSON back: the collections
@@ -3382,7 +3664,9 @@ def collection_settings_submit(request: Request, form: FormData = Depends(parsed
         return JSONResponse(
             {
                 "status": False,
-                "error": t("params.settings_error_unknown", names=", ".join(unknown)),
+                "error": t(
+                    "params.settings_error_unknown", names=", ".join(unknown)
+                ),
             },
             status_code=400,
         )
@@ -3421,7 +3705,9 @@ def collection_settings_submit(request: Request, form: FormData = Depends(parsed
                 search_options=search,
                 generation_options=generation,
             )
-        except Exception as exc:  # noqa: BLE001 - e.g. an engine without the endpoint
+        except (
+            Exception
+        ) as exc:  # noqa: BLE001 - e.g. an engine without the endpoint
             logger.exception("Cannot save the settings of the collection %s", name)
             result = {"status": False, "errors": [{"msg": str(exc)}]}
         if isinstance(result, dict) and result.get("status"):

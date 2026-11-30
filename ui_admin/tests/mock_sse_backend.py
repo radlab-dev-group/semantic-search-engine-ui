@@ -219,7 +219,9 @@ def _multi_collection_answer(collections, mode):
             "document_name": f"[{MULTI_COLLECTION_FIXTURE[name]['display_name']}] {doc_name}",
             "original_document_name": doc_name,
             "collection_name": name,
-            "collection_display_name": MULTI_COLLECTION_FIXTURE[name]["display_name"],
+            "collection_display_name": MULTI_COLLECTION_FIXTURE[name][
+                "display_name"
+            ],
             "page_number": index,
             "text_str": f"Fragment z {name}",
         }
@@ -487,14 +489,130 @@ PROFILES_SUPPORTED = [True]
 SETTINGS_REFUSED = {"user_live"}
 
 
+ORGANISATION_USERS = [
+    {
+        "username": "anna_nowak",
+        "display_name": "Anna Nowak",
+        "email": "anna.nowak@radlab.pl",
+        "is_self": False,
+    },
+    {
+        "username": "piotr_kowalski",
+        "display_name": "Piotr Kowalski",
+        "email": "piotr.kowalski@radlab.pl",
+        "is_self": False,
+    },
+    {
+        "username": "user",
+        "display_name": "Administrator",
+        "email": "user@radlab.pl",
+        "is_self": True,
+    },
+]
+
+
+def _default_sharing():
+    return {
+        "scope": "private",
+        "shared_with_organisation": False,
+        "shared_users": [],
+        "shared_users_count": 0,
+        "shared_groups": [],
+        "permission": "read",
+    }
+
+
 def _listed_collection(entry):
-    if not PROFILES_SUPPORTED[0]:
-        return entry
     listed = dict(entry)
+    listed.setdefault("owner", "user")
+    listed.setdefault("is_owner", listed["owner"] == "user")
+    sharing = dict(_default_sharing())
+    if isinstance(entry.get("sharing"), dict):
+        sharing.update(entry["sharing"])
+    listed["sharing"] = sharing
+    if "can_edit" not in listed:
+        listed["can_edit"] = bool(
+            listed["is_owner"] or sharing.get("permission") == "write"
+        )
+    if not PROFILES_SUPPORTED[0]:
+        return listed
     metadata = entry.get("metadata_json") or {}
     for key, defaults in COLLECTION_PROFILES.values():
         listed[key] = {**defaults, **(metadata.get(key) or {})}
     return listed
+
+
+def _save_collection_sharing(body):
+    name = body.get("collection_name")
+    collection = next((c for c in COLLECTIONS if c["name"] == name), None)
+    if collection is None or collection.get("is_owner", True) is False:
+        return {
+            "status": False,
+            "errors": [
+                {
+                    "error_code": "000002___chat",
+                    "message": "Given collection does not exist!",
+                }
+            ],
+        }
+    scope = str(body.get("scope") or "").strip()
+    if scope not in ("private", "organisation", "users"):
+        return {
+            "status": False,
+            "errors": [
+                {"error_code": "000001_GENERAL", "message": "Invalid params"}
+            ],
+        }
+    permission = str(body.get("permission") or "read").strip()
+    if permission not in ("read", "write"):
+        return {
+            "status": False,
+            "errors": [
+                {"error_code": "000001_GENERAL", "message": "Invalid params"}
+            ],
+        }
+    raw_users = body.get("usernames[]") or body.get("usernames") or []
+    if isinstance(raw_users, str):
+        raw_users = [raw_users]
+    target_users = [
+        str(u).strip()
+        for u in raw_users
+        if str(u).strip() and str(u).strip() != "user"
+    ]
+    known_colleagues = {
+        u["username"] for u in ORGANISATION_USERS if not u.get("is_self")
+    }
+    if scope == "users":
+        if not target_users:
+            return {
+                "status": False,
+                "errors": [
+                    {
+                        "error_code": "000009_DATA",
+                        "message": "Select at least one organisation user.",
+                    }
+                ],
+            }
+        if any(u not in known_colleagues for u in target_users):
+            return {
+                "status": False,
+                "errors": [
+                    {
+                        "error_code": "000010_DATA",
+                        "message": "Specified users not found in organisation.",
+                    }
+                ],
+            }
+    sharing = {
+        "scope": scope,
+        "shared_with_organisation": scope == "organisation",
+        "shared_users": sorted(set(target_users)) if scope == "users" else [],
+        "shared_users_count": (len(set(target_users)) if scope == "users" else 0),
+        "shared_groups": [],
+        "permission": "read" if scope == "private" else permission,
+    }
+    collection["sharing"] = sharing
+    return _ok({"collection_name": name, "sharing": sharing})
 
 
 def _save_collection_options(body):
@@ -517,7 +635,9 @@ def _save_collection_options(body):
     if top_p is not None and not 0.0 < float(top_p) <= 1.0:
         return {
             "status": False,
-            "errors": [{"error_code": "000001_GENERAL", "message": "Invalid params"}],
+            "errors": [
+                {"error_code": "000001_GENERAL", "message": "Invalid params"}
+            ],
         }
     metadata = dict(collection.get("metadata_json") or {})
     for section in ("search", "generation"):
@@ -1023,6 +1143,16 @@ class MockHandler(BaseHTTPRequestHandler):
             return self._send(
                 _ok({"collections": [_listed_collection(c) for c in COLLECTIONS]})
             )
+        if ep == "organisation_users":
+            return self._send(
+                _ok(
+                    {
+                        "organisation": "RadLab",
+                        "current_user": "user",
+                        "users": ORGANISATION_USERS,
+                    }
+                )
+            )
         if ep == "generative_models":
             return self._send(
                 _ok({"llama-8b": {"ctx": 4096}, "qwen-7b": {"ctx": 8192}})
@@ -1155,15 +1285,15 @@ class MockHandler(BaseHTTPRequestHandler):
                     {
                         "chat_id": chat_id,
                         "collection_name": chat.get("collection_name"),
-                        "collection_names": chat.get("collection_names") or [
-                            name
-                            for name in [chat.get("collection_name")]
-                            if name
-                        ],
-                        "multi_collection_mode": (chat.get("search_options") or {})
-                        .get("multi_collection_mode")
-                        if isinstance(chat.get("search_options"), dict)
-                        else None,
+                        "collection_names": chat.get("collection_names")
+                        or [name for name in [chat.get("collection_name")] if name],
+                        "multi_collection_mode": (
+                            (chat.get("search_options") or {}).get(
+                                "multi_collection_mode"
+                            )
+                            if isinstance(chat.get("search_options"), dict)
+                            else None
+                        ),
                         "title": chat.get("title"),
                         "created_on": chat.get("created_on"),
                         "is_read_only": False,
@@ -1221,6 +1351,22 @@ class MockHandler(BaseHTTPRequestHandler):
                 )
             return self._send(_ok({"deleted": True}))
         if ep == "upload_and_index_files":
+            target = _collection(body.get("collection_name"))
+            if (
+                target is not None
+                and _listed_collection(target).get("can_edit") is False
+            ):
+                return self._send(
+                    {
+                        "status": False,
+                        "errors": [
+                            {
+                                "error_code": "000008_DATA",
+                                "message": "Collection is shared as read-only.",
+                            }
+                        ],
+                    }
+                )
             refused = _refused_chunking(
                 body.get("collection_name"),
                 body.get("indexing_options"),
@@ -1286,11 +1432,7 @@ class MockHandler(BaseHTTPRequestHandler):
                     {"collections": names, "mode": mode, "limit": limit}
                 )
                 return self._send(
-                    _ok(
-                        _multi_collection_response(
-                            names, mode=mode, limit=limit
-                        )
-                    )
+                    _ok(_multi_collection_response(names, mode=mode, limit=limit))
                 )
             MULTI_COLLECTION_CONTEXT.clear()
             return self._send(_ok(SEARCH_RESPONSE))
@@ -1349,6 +1491,8 @@ class MockHandler(BaseHTTPRequestHandler):
             )
         if ep == "set_collection_options":
             return self._send(_save_collection_options(body))
+        if ep == "set_collection_sharing":
+            return self._send(_save_collection_sharing(body))
         if ep == "set_documents_use_in_search":
             names = body.get("documents[]") or []
             found = [name for name in names if name in DOCUMENTS_IN_SEARCH]
@@ -1376,6 +1520,22 @@ class MockHandler(BaseHTTPRequestHandler):
                 )
             )
         if ep == "add_and_index_texts":
+            target = _collection(body.get("collection_name"))
+            if (
+                target is not None
+                and _listed_collection(target).get("can_edit") is False
+            ):
+                return self._send(
+                    {
+                        "status": False,
+                        "errors": [
+                            {
+                                "error_code": "000008_DATA",
+                                "message": "Collection is shared as read-only.",
+                            }
+                        ],
+                    }
+                )
             refused = _refused_chunking(
                 body.get("collection_name"),
                 body.get("indexing_options"),
@@ -1447,9 +1607,13 @@ class MockHandler(BaseHTTPRequestHandler):
                 names = [str(names)]
             names = list(dict.fromkeys(str(name) for name in names if str(name)))
             chat["collection_names"] = names
-            chat["collection_name"] = names[0] if names else chat.get("collection_name")
+            chat["collection_name"] = (
+                names[0] if names else chat.get("collection_name")
+            )
             if isinstance(chat.get("search_options"), dict):
-                chat["search_options"] = dict(chat["search_options"], collection_names=names)
+                chat["search_options"] = dict(
+                    chat["search_options"], collection_names=names
+                )
             question = body.get("user_message", "")
             if not chat["title"]:
                 chat["title"] = question[:80]
@@ -1463,7 +1627,9 @@ class MockHandler(BaseHTTPRequestHandler):
 
             answer_id = 200 + len(chat["messages"])
             if len(names) > 1:
-                answer_text = f"Odpowiedź na pytanie: {question} na podstawie [1][2]."
+                answer_text = (
+                    f"Odpowiedź na pytanie: {question} na podstawie [1][2]."
+                )
                 msg_state = {
                     "rag_message_state": {
                         "sse_answer": {

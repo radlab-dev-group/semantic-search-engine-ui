@@ -35,21 +35,29 @@
       {% endif %}
       <ul class="collection-grid" data-collection-grid>
         {% for coll in collections %}
-          <li class="collection" data-collection-card data-search="{{ (coll.display_name ~ ' ' ~ coll.name) | lower }}">
+          {% set coll_is_owner = coll.is_owner if coll.is_owner is not none else true %}
+          {% set coll_can_edit = coll.can_edit if coll.can_edit is not none else coll_is_owner %}
+          {% set coll_sharing = coll.sharing if coll.sharing else {'scope': 'private', 'permission': 'read', 'shared_users_count': 0} %}
+          {% set coll_perm_short = t('sharing.perm_write_short') if coll_sharing.permission == 'write' else t('sharing.perm_read_short') %}
+          <li class="collection" data-collection-card data-search="{{ (coll.display_name ~ ' ' ~ coll.name ~ ((' ' ~ coll.owner) if (not coll_is_owner and coll.owner) else '')) | lower }}">
             <div class="collection__head">
               <span class="collection__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="7" ry="2.75"/><path d="M5 6v6c0 1.52 3.13 2.75 7 2.75s7-1.23 7-2.75V6"/><path d="M5 12v6c0 1.52 3.13 2.75 7 2.75s7-1.23 7-2.75v-6"/></svg></span>
               <div class="collection__title">
                 <h3 title="{{ coll.display_name }}">{{ coll.display_name }}</h3>
                 <span class="mono" title="{{ coll.name }}">{{ coll.name }}</span>
               </div>
-              <form method="post" action="/collections/delete" class="inline-form collection__delete"
-                    data-confirm="{{ t('collections.delete_confirm', name=coll.display_name or coll.name) }}"
-                    data-confirm-title="{{ t('confirm.delete_collection_title') }}"
-                    data-confirm-ok="{{ t('collections.delete') }}"
-                    data-confirm-phrase="{{ coll.name }}">
-                <input type="hidden" name="collection_name" value="{{ coll.name }}">
-                <button type="submit" class="btn btn--danger-ghost btn--sm btn--icon" title="{{ t('collections.delete_title') }}" aria-label="{{ t('collections.delete_title') }}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M9.5 7V4.5h5V7"/><path d="M6.5 7l.9 12a1.5 1.5 0 0 0 1.5 1.4h6.2a1.5 1.5 0 0 0 1.5-1.4l.9-12"/><path d="M10 11v5.5M14 11v5.5"/></svg></button>
-              </form>
+              {% if coll_is_owner %}
+                <form method="post" action="/collections/delete" class="inline-form collection__delete"
+                      data-confirm="{{ t('collections.delete_confirm', name=coll.display_name or coll.name) }}"
+                      data-confirm-title="{{ t('confirm.delete_collection_title') }}"
+                      data-confirm-ok="{{ t('collections.delete') }}"
+                      data-confirm-phrase="{{ coll.name }}">
+                  <input type="hidden" name="collection_name" value="{{ coll.name }}">
+                  <button type="submit" class="btn btn--danger-ghost btn--sm btn--icon" title="{{ t('collections.delete_title') }}" aria-label="{{ t('collections.delete_title') }}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M9.5 7V4.5h5V7"/><path d="M6.5 7l.9 12a1.5 1.5 0 0 0 1.5 1.4h6.2a1.5 1.5 0 0 0 1.5-1.4l.9-12"/><path d="M10 11v5.5M14 11v5.5"/></svg></button>
+                </form>
+              {% else %}
+                <span class="badge badge--shared">{{ t('sharing.badge_shared') }}</span>
+              {% endif %}
             </div>
             <p class="collection__desc"{% if coll.description %} title="{{ coll.description }}"{% endif %}>
               {% if coll.description %}{{ coll.description }}{% else %}<span class="muted">{{ t('collections.no_description') }}</span>{% endif %}
@@ -99,16 +107,46 @@
                     <span>{{ t('collections.reranker_title', model=coll.model_reranker or t('collections.model_unavailable')) }}</span>
                   </span>
                 </span>
+                {% if coll_is_owner %}
+                  <a class="collection__sharing{% if coll_sharing.scope != 'private' %} is-active{% endif %}"
+                     href="/collections/manage?collection_name={{ coll.name | urlencode }}#collection-sharing"
+                     title="{{ t('sharing.card_manage_title') }}">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                    <span>
+                      {%- if coll_sharing.scope == 'organisation' -%}
+                        {{ t('sharing.card_org_status', permission=coll_perm_short) }}
+                      {%- elif coll_sharing.scope == 'users' -%}
+                        {{ t('sharing.card_users_status', n=coll_sharing.shared_users_count, permission=coll_perm_short) }}
+                      {%- elif coll_sharing.scope == 'groups' -%}
+                        {{ t('sharing.card_groups_status', permission=coll_perm_short) }}
+                      {%- else -%}
+                        {{ t('sharing.card_private_action') }}
+                      {%- endif -%}
+                    </span>
+                  </a>
+                {% else %}
+                  <span class="collection__sharing is-recipient">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                    <span>{{ t('sharing.card_shared_by', owner=coll.owner or '—', permission=coll_perm_short) }}</span>
+                  </span>
+                {% endif %}
               </span>
               <span class="collection__actions">
                 <a class="btn btn--ghost btn--sm" href="/collections/manage?collection_name={{ coll.name | urlencode }}">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3.5H7a1.5 1.5 0 0 0-1.5 1.5v14A1.5 1.5 0 0 0 7 20.5h10a1.5 1.5 0 0 0 1.5-1.5V8z"/><path d="M14 3.5V8h4.5"/></svg>
                   {{ t('collections.documents') }}
                 </a>
-                <a class="btn btn--ghost btn--sm" href="/documents/upload?collection_name={{ coll.name | urlencode }}" title="{{ t('collections.upload_title') }}">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-                  {{ t('collections.upload') }}
-                </a>
+                {% if coll_can_edit %}
+                  <a class="btn btn--ghost btn--sm" href="/documents/upload?collection_name={{ coll.name | urlencode }}" title="{{ t('collections.upload_title') }}">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                    {{ t('collections.upload') }}
+                  </a>
+                {% else %}
+                  <span class="btn btn--ghost btn--sm btn--disabled" aria-disabled="true" title="{{ t('sharing.upload_read_only_hint') }}">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                    {{ t('collections.upload') }}
+                  </span>
+                {% endif %}
                 <a class="btn btn-primary btn--sm collection__action--search" href="/search?collection_name={{ coll.name | urlencode }}">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>
                   {{ t('collections.search') }}

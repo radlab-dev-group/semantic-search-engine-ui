@@ -58,6 +58,17 @@
           <a class="btn btn-primary" href="/collections#new-collection">{{ t('upload.create_collection') }}</a>
         </div>
       </div>
+    {% elif active_coll_info and active_coll_info.can_edit is sameas false %}
+      <div class="empty-state">
+        <span class="empty-state__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span>
+        <h3>{{ t('sharing.read_only_upload_title') }}</h3>
+        <p class="muted">{{ t('sharing.read_only_upload_desc', name=active_coll_info.display_name or selected_collection, owner=active_coll_info.owner or '—') }}</p>
+        <div class="btn-row btn-row--center">
+          <a class="btn btn-primary btn--sm" href="/search?collection_name={{ selected_collection | urlencode }}">{{ t('upload.search_in_collection') }}</a>
+          <a class="btn btn--chat btn--sm" href="/chat?collection_name={{ selected_collection | urlencode }}">{{ t('upload.chat_with_collection') }}</a>
+          <a class="btn btn--ghost btn--sm" href="/collections/manage?collection_name={{ selected_collection | urlencode }}">{{ t('upload.see_documents') }}</a>
+        </div>
+      </div>
     {% else %}
       <div class="tabs tabs--methods" role="tablist" aria-label="{{ t('upload.methods_label') }}" data-tabs>
         <button type="button" class="tabs__btn {% if method == 'files' %}is-active{% endif %}" role="tab" id="tab-add-files"
