@@ -29,6 +29,7 @@ import abc
 import json
 
 import requests
+from starlette.datastructures import UploadFile
 
 
 def clean_name_list(names, fallback: str | None = None) -> list[str]:
@@ -299,10 +300,24 @@ class SemanticSearchEngineAPI(BaseApiInterface):
         collection_name: str,
         indexing_options: dict,
         lang: str | None = None,
-    ) -> list | None:
+        *,
+        file_metadata_file: UploadFile | None = None,
+    ) -> dict | None:
+        """Forward documents and the optional JSON file as separate parts."""
         upl_files = self._prepare_files_to_upload(files_to_upload)
-        if not len(upl_files):
+        if not upl_files:
             return None
+        if file_metadata_file is not None:
+            upl_files.append(
+                (
+                    "file_metadata_file",
+                    (
+                        file_metadata_file.filename,
+                        file_metadata_file.file,
+                        "application/json",
+                    ),
+                )
+            )
         data = {
             "collection_name": collection_name,
             "indexing_options": json.dumps(indexing_options),
