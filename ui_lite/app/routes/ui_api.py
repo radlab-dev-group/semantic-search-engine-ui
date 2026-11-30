@@ -14,9 +14,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.core.answers import (
-    build_answer,
-    extract_results,
+    build_rag_answer,
     filetype,
+    rag_query_options,
     render_plain,
     stem,
 )
@@ -394,22 +394,11 @@ async def ask(request: Request, data: AskIn):
         return _error(exc)
 
     body = body or {}
-    text = body.get("generated_assistant_message") or ""
-    fragments, answer_id, rag_ran = extract_results(
-        body, turn_names[0] if len(turn_names) == 1 else None
+    answer = build_rag_answer(
+        body.get("generated_assistant_message") or "",
+        body,
+        default_collection=turn_names[0] if len(turn_names) == 1 else None,
     )
-    if fragments:
-        answer = build_answer(text, fragments)
-        answer["no_sources"] = False
-    else:
-        answer = {
-            "html": render_plain(text),
-            "plain": text,
-            "groups": [],
-            "documents_used": 0,
-            "fragments": 0,
-            "no_sources": True,
-        }
     history = body.get("history") or []
     message_id = next(
         (m.get("id") for m in reversed(history) if m.get("role") == "assistant"),
@@ -417,7 +406,6 @@ async def ask(request: Request, data: AskIn):
     )
     answer.update(
         {
-            "answer_id": answer_id,
             "message_id": message_id,
             "generation_time": body.get("generation_time"),
             "format": fmt["id"],
@@ -455,6 +443,46 @@ async def ask(request: Request, data: AskIn):
     return {"chat_id": chat_id, "answer": answer}
 
 
+def _chat_scope(entry: dict, meta: dict) -> dict[str, Any]:
+    # Current engines return the saved selection. Keep the memory fallback
+    # for older engines which return only messages or a primary collection.
+    names = (
+        _collection_names(entry.get("collection_names"))
+        or _collection_names(meta.get("collection_names"), meta.get("collection"))
+        or _collection_names(None, entry.get("collection_name"))
+    )
+    return {
+        "collection": names[0] if names else None,
+        "collection_names": names,
+        "multi_collection_mode": _mode(
+            entry.get("multi_collection_mode") or meta.get("multi_collection_mode")
+        ),
+    }
+
+
+def _history_document_scope(
+    names: list[str], query: dict[str, Any]
+) -> dict[str, Any]:
+    """Restore the most recent search's document filters if history exposes them."""
+    targets = _collection_names(query.get("collection_names"))
+    flat = query.get("documents") or None
+    if len(names) == 1:
+        return {"documents": flat}
+    if not targets or not set(targets).issubset(names):
+        return {}
+    per_collection = query.get("collection_search_options") or {}
+    return {
+        "documents_by_collection": {
+            name: (
+                (per_collection.get(name, {}).get("documents", flat) or None)
+                if name in targets
+                else []
+            )
+            for name in names
+        }
+    }
+
+
 @router.get("/chats")
 async def chats(request: Request):
     """GET chats → list for the history (title = first question, date = last message)."""
@@ -473,16 +501,12 @@ async def chats(request: Request):
         if not first:
             continue
         meta = store.get(sid, f"chat:{entry.get('chat_id')}") or {}
-        names = _collection_names(
-            entry.get("collection_names"),
-            meta.get("collection_names") or entry.get("collection_name"),
-        )
         out.append(
             {
                 "chat_id": entry.get("chat_id"),
                 "title": _title(first.get("text") or ""),
                 "updated": (messages[-1].get("date_time") if messages else None),
-                "collection": names[0] if names else None,
+                **_chat_scope(entry, meta),
             }
         )
     out.sort(key=lambda c: c["updated"] or "", reverse=True)
@@ -491,7 +515,7 @@ async def chats(request: Request):
 
 @router.get("/chats/{chat_id}")
 async def chat_detail(request: Request, chat_id: int):
-    """Conversation messages from GET chats; sources only from the current session (until CR-04)."""
+    """Resume the saved collection set and recover sources from message state."""
     try:
         body = await backend(request, "GET", "chats")
     except ApiError as exc:
@@ -503,9 +527,14 @@ async def chat_detail(request: Request, chat_id: int):
     if entry is None:
         return JSONResponse({"error": "not_found"}, status_code=404)
     store, sid = request.app.state.store, _sid(request)
+    meta = store.get(sid, f"chat:{chat_id}") or {}
+    scope = _chat_scope(entry, meta)
+    names = scope["collection_names"]
+    default_collection = names[0] if len(names) == 1 else None
     messages = []
     last_question = ""
     last_user_state = None
+    last_query = {}
     for m in sorted(
         entry.get("chat_history") or [], key=lambda x: x.get("number") or 0
     ):
@@ -514,39 +543,44 @@ async def chat_detail(request: Request, chat_id: int):
             last_user_state = m.get("state")
             messages.append({"role": "user", "text": last_question})
         elif m.get("role") == "assistant":
+            state = m.get("state") or last_user_state
+            last_user_state = None
+            rag_body = {"last_state": [state]} if state else {}
+            last_query = rag_query_options(rag_body) or last_query
             stored = store.get(sid, f"answer:{m.get('id')}")
             if stored:
                 messages.append({"role": "assistant", "answer": stored})
-                last_user_state = None
+                continue
+            text = m.get("text") or ""
+            ans = build_rag_answer(text, rag_body, default_collection)
+            if not ans["no_sources"]:
+                ans["message_id"] = m.get("id")
+                ans["question"] = last_question
+                messages.append({"role": "assistant", "answer": ans})
             else:
-                text = m.get("text") or ""
-                state = m.get("state") or last_user_state
-                last_user_state = None
-                fragments, answer_id, _rag_ran = extract_results(
-                    {"last_state": [state]} if state else {}
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "legacy": True,
+                        "html": render_plain(text),
+                        "plain": text,
+                        "question": last_question,
+                    }
                 )
-                if fragments:
-                    ans = build_answer(text, fragments)
-                    ans["no_sources"] = False
-                    ans["answer_id"] = answer_id
-                    ans["message_id"] = m.get("id")
-                    ans["question"] = last_question
-                    messages.append({"role": "assistant", "answer": ans})
-                else:
-                    messages.append(
-                        {
-                            "role": "assistant",
-                            "legacy": True,
-                            "html": render_plain(text),
-                            "plain": text,
-                            "question": last_question,
-                        }
-                    )
-    meta = store.get(sid, f"chat:{chat_id}") or {}
+    doc_scope = {"documents": None, "documents_by_collection": None}
+    doc_scope.update(_history_document_scope(names, last_query))
+    # Session metadata also covers turns in which the backend didn't run RAG.
+    if "documents" in meta:
+        doc_scope["documents"] = meta["documents"]
+    if meta.get("documents_by_collection"):
+        doc_scope["documents_by_collection"] = {
+            **(doc_scope["documents_by_collection"] or {}),
+            **meta["documents_by_collection"],
+        }
     return {
         "chat_id": chat_id,
-        "collection": meta.get("collection") or entry.get("collection_name"),
-        "documents": meta.get("documents"),
+        **scope,
+        **doc_scope,
         "messages": messages,
         "read_only": bool(entry.get("is_read_only")),
     }
