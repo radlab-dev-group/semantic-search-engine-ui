@@ -179,7 +179,7 @@
     "identity": "Identyfikacja",
     "code_name": "Nazwa kodowa kolekcji",
     "code_name_placeholder": "moje-dokumenty",
-    "code_name_hint_html": "Ostateczna nazwa kolekcji będzie miała postać <code>&lt;użytkownik&gt;_&lt;nazwa kodowa&gt;</code>.",
+    "code_name_hint_html": "Ostateczna nazwa kolekcji będzie miała postać <code>&lt;użytkownik&gt;_&lt;nazwa kodowa&gt;</code>, małymi literami: nazwa kolekcji Milvus jest identyfikatorem, więc akcenty, spacje i interpunkcja zamienią się na podkreślenia.",
     "display_name": "Wyświetlana nazwa kolekcji",
     "display_name_placeholder": "Moje dokumenty",
     "description": "Opis kolekcji",
@@ -231,7 +231,8 @@
     "chunking_too_long": "Chunk jest dłuższy niż maksymalne wejście wybranego embedera — zmniejsz rozmiar chunka albo wybierz inny model.",
     "chunking_overlap_error": "Zakładka musi mieścić się w przedziale od 0 do rozmiaru chunka (wyłącznie).",
     "strict_chunking": "Rygorystyczny podział (strict)",
-    "strict_chunking_desc": "Indeksowanie z innymi wartościami niż zadeklarowane zostanie odrzucone przez silnik (CHUNKING_MISMATCH)."
+    "strict_chunking_desc": "Indeksowanie z innymi wartościami niż zadeklarowane zostanie odrzucone przez silnik (CHUNKING_MISMATCH).",
+    "code_name_cleaned": "Zapisano pod oczyszczoną nazwą — nazwa kolekcji Milvus jest identyfikatorem (tylko litery, cyfry i podkreślenia)."
   },
   "manage": {
     "title": "SSE - zarządzanie kolekcją",
@@ -820,7 +821,8 @@
     "sharing_selected_count": "Wybrano: {n}",
     "sharing_badge_private": "Prywatna",
     "sharing_badge_org": "Cała organizacja",
-    "sharing_badge_users": "Wybrani ({n})"
+    "sharing_badge_users": "Wybrani ({n})",
+    "collection_name_preview": "Nazwa kolekcji: {name}"
   },
   "indexing": {
     "title": "Postęp indeksowania",

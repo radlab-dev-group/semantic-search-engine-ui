@@ -6,17 +6,17 @@ Prezentacja oparta jest o renderowane po stronie serwera szablony HTML (bez zewn
 ## Uruchomienie
 
 ```bash
-cd fastapi_ui
+cd ui_admin
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-bash run.sh                       # http://localhost:8000
+bash run.sh                       # http://localhost:8123
 ```
 
 Bezpośrednio:
 
 ```bash
-cd fastapi_ui
-uvicorn server:app --host 0.0.0.0 --port 8000
+cd ui_admin
+uvicorn server:app --host 0.0.0.0 --port 8123
 ```
 
 ### Zmienne środowiskowe
@@ -24,7 +24,7 @@ uvicorn server:app --host 0.0.0.0 --port 8000
 | Zmienna | Domyślnie | Opis |
 | --- | --- | --- |
 | `UI_HOST` | `0.0.0.0` | adres nasłuchu Uvicorn |
-| `UI_PORT` | `8000` | port Uvicorn |
+| `UI_PORT` | `8123` | port Uvicorn (`run.sh`; `ui_lite` używa `8124`) |
 | `UI_CONFIG_PATH` | `configs/ui-configuration.json` | ścieżka do konfiguracji API |
 | `UI_SECRET_KEY` | `change-me-in-production` | klucz podpisujący ciasteczko sesji (**zmień w produkcji**) |
 | `UI_MAX_UPLOAD_SIZE_MB` | `6000` | limit rozmiaru pojedynczego pliku przy uploadzie (w MB) |
@@ -40,7 +40,7 @@ Konfiguracja hostów/endpointów backendu znajduje się w pliku `configs/ui-conf
 | --- | --- |
 | `GET /home` | Strona główna z opisem projektu i schematem pipeline'u RAG |
 | `GET/POST /login`, `GET /logout` | Logowanie użytkownika (token Django `Authorization: Token ...`) i wylogowanie |
-| `GET /collections`, `POST /collections/new`, `POST /collections/delete` | **Baza wiedzy → Kolekcje**: lista kolekcji (`GET api/collections`, z chunkingiem z `metadata_json`), tworzenie nowej kolekcji (`api/embedders` / `api/rerankers` z `models_info`, `api/filter_options` → `chunking_defaults`, opcjonalne `chunking` + `strict_chunking` w `POST api/new_collection`) oraz usuwanie kolekcji (`POST api/delete_collection`) |
+| `GET /collections`, `POST /collections/new`, `POST /collections/delete` | **Baza wiedzy → Kolekcje**: lista kolekcji (`GET api/collections`, z chunkingiem z `metadata_json`), tworzenie nowej kolekcji (`api/embedders` / `api/rerankers` z `models_info`, `api/filter_options` → `chunking_defaults`, opcjonalne `chunking` + `strict_chunking` w `POST api/new_collection`; nazwa kolekcji powstaje z nazwy kodowej i loginu, `core/naming.py`) oraz usuwanie kolekcji (`POST api/delete_collection`) |
 | `GET /collections/manage`, `POST /collections/manage/delete-*` | **Baza wiedzy → Dokumenty**: lista dokumentów kolekcji, usuwanie dokumentów (`api/delete_documents`), usuwanie chunków tekstu (`api/delete_texts`), włączanie/wyłączanie dokumentów w wyszukiwaniu (`POST /collections/manage/visibility` → `api/set_documents_use_in_search`) oraz usuwanie kolekcji |
 | `GET /collections/documents/preview` | **Baza wiedzy → Dokumenty → Podgląd**: cała treść jednego dokumentu w osobnym oknie (`GET api/document_content`); `?download=1` zwraca ten tekst jako plik `.txt` |
 | `GET/POST /documents/upload`, `POST /collections/manage/add-text` | **Baza wiedzy → Dodaj treść**: upload plików (`pdf/docx/txt/html/md/zip`) z opcjami indeksowania albo wklejenie surowego tekstu (`api/add_and_index_texts`); klucze chunkingu w `indexing_options` są opcjonalne (domyślnie ustawienia kolekcji), błędy `000005_DATA` / `000006_DATA` wracają na formularz |
@@ -61,6 +61,23 @@ Konfiguracja hostów/endpointów backendu znajduje się w pliku `configs/ui-conf
   Identyczne nazwy pokazują się raz; wybrany filtr pasuje do tej nazwy w każdej
   przeszukiwanej kolekcji. Jeśli w Search przy kilku kolekcjach nie wybrano
   pozycji w danej liście, pozostają w mocy filtry zapisane w profilach kolekcji.
+- **Nazwa kolekcji** (`core/naming.py`): nazwa kodowa z formularza nie jest
+  nazwą, pod którą kolekcja powstaje — silnik nazywa nią swoją kolekcję w
+  Milvus, a nazwa kolekcji Milvus jest identyfikatorem. UI składa
+  `<użytkownik>_<nazwa kodowa>` i czyści obie części: małe litery, akcenty
+  złożone (`ą` → `a`, `ł` → `l`, `ß` → `ss`), każdy ciąg znaków spoza
+  identyfikatora zamieniony na jedno podkreślenie, bez podkreśleń na krańcach,
+  podkreślenie na początku, gdy nazwa zaczyna się od cyfry, najwyżej 255 znaków
+  (`MILVUS_COLLECTION_NAME_MAX_LENGTH`), a przy przecinaniu długość idzie w
+  zgodę na część opisową, nie na login. Ta sama reguła obowiązuje w silniku
+  (`sse_api/data/core/naming.py`, od 0.1.9) i w
+  `app/static/js/collection_name.js` — ten ostatni plik nie dotyka DOM-u, więc
+  `tests/smoke_test.py` uruchamia go w `node` i porównuje z Pythonem, żeby
+  podgląd nie odjechał od nazwy, którą zapisze serwer. Pod polem formularza
+  (`initCollectionNamePreview`) pokazuje się „Nazwa kolekcji: …”, a podsumowanie
+  po utworzeniu kolekcji mówi, gdy nazwę trzeba było wyczyścić. Nazwy
+  istniejącej kolekcji nie zmienia się — razem z nią zmienić musiałyby się
+  wszystkie wektory — więc po jej stronie zostają nazwa wyświetlana i opis.
 - `GET /lang/{pl|en}?next=/sciezka` — przełącza język interfejsu (ciasteczko
   `sse_lang`, rok ważności) i wraca na stronę `next` (tylko ścieżki lokalne).
 - `GET /search/history/{query_response_id}` — wyszukiwanie z historii: pytanie,
@@ -175,7 +192,7 @@ stron — panel po prostu nie pojawia się, a trasa JSON zwraca 502.
 Logowanie (`POST /login`) wysyła `username`/`password` na `api/login`, a zwrócony
 `token` jest zapisywany w podpisanej sesji (ciasteczko `sse_ui_session`) — hasło
 nigdy nie jest przechowywane. Wszystkie kolejne żądania idą z nagłówkiem
-`Authorization: Token <token>` (patrz `fastapi_ui/core/api.py`).
+`Authorization: Token <token>` (patrz `ui_admin/core/api.py`).
 
 Format odpowiedzi backendu (radlab-semantic-search-engine):
 
@@ -447,15 +464,15 @@ odmowę silnika i przycięcie długich tekstów. Nie wymaga prawdziwego backendu
 ani bazy wektorów.
 
 ```bash
-cd fastapi_ui
+cd ui_admin
 .venv/bin/pip install httpx            # zależność testowa
-.venv/bin/python tests/smoke_test.py     # 198 checków, wyjście != 0 przy porażce
+.venv/bin/python tests/smoke_test.py     # ~300 checków, wyjście != 0 przy porażce
 ```
 
 ## Struktura katalogów
 
 ```text
-fastapi_ui/
+ui_admin/
 ├── server.py              # aplikacja FastAPI: trasy, sesja, przygotowanie danych
 ├── run.sh                 # skrypt uruchomieniowy
 ├── requirements.txt
@@ -464,6 +481,7 @@ fastapi_ui/
 ├── core/
 │   ├── api.py             # klient REST API SSE
 │   ├── collection_settings.py # ustawienia kolekcji <-> panel parametrów
+│   ├── naming.py        # nazwa kolekcji -> identyfikator Milvus (podgląd w formularzu)
 │   ├── constants.py
 │   ├── i18n.py            # tłumaczenia interfejsu (pl / en), wybór języka
 │   ├── markdown.py        # renderowanie Markdown z podświetlaniem i tabelami

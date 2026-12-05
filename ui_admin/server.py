@@ -12,9 +12,9 @@ Application routes:
     /search/history    -> Search history per collection
 
 Run with:
-    cd fastapi_ui && bash run.sh
+    cd ui_admin && bash run.sh
 or:
-    cd fastapi_ui && uvicorn server:app --host 0.0.0.0 --port 8000
+    cd ui_admin && uvicorn server:app --host 0.0.0.0 --port 8123
 """
 
 import datetime
@@ -49,6 +49,7 @@ from core.answers import (
 )
 from core.api import SemanticSearchEngineAPI
 from core.markdown import render_markdown
+from core.naming import collection_full_name, is_clean_collection_name
 from core.state_store import (
     LAST_QUERY_RESPONSE_ID,
     LAST_SEARCH_PARAMS,
@@ -59,7 +60,7 @@ from core.state_store import clear_state, get_state, set_state
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
 )
-logger = logging.getLogger("fastapi_ui")
+logger = logging.getLogger("sse_ui")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get(
@@ -418,22 +419,6 @@ def parse_indexing_options(form: FormData) -> dict:
 # --------------------------------------------------------------------------- #
 # Data preparation
 # --------------------------------------------------------------------------- #
-def _clean_collection_part(name: str) -> str:
-    return (
-        name.replace(" ", "_")
-        .replace("'", "")
-        .replace('"', "")
-        .replace(".", "_")
-        .replace("\t", "_")
-    )
-
-
-def proper_collection_name(orig_col_name: str, username_str: str) -> str:
-    prefix = _clean_collection_part(username_str)
-    name = _clean_collection_part(orig_col_name)
-    return f"{prefix}_{name}"
-
-
 def format_count(value) -> str:
     """Count with a space as the thousands separator ("12 000")."""
     try:
@@ -1757,10 +1742,12 @@ def new_collection_submit(request: Request, form: FormData = Depends(parsed_form
     username = get_username(request)
     t = translator(request)
 
+    # The code name is what the person typed; the collection is created under
+    # "<username>_<code name>" cleaned into an identifier Milvus accepts, and
+    # app.js shows the same name while it is typed (core/naming.py).
+    code_name = str(form.get("collection_name") or "")
     collection_params = {
-        "collection_name": proper_collection_name(
-            form.get("collection_name", ""), username or ""
-        ),
+        "collection_name": collection_full_name(username or "", code_name),
         "collection_display_name": form.get("collection_display_name", ""),
         "embedder_index_type": form.get("embedder_index_type", "IVF_FLAT"),
         "collection_description": form.get("collection_description", "")
@@ -1831,6 +1818,11 @@ def new_collection_submit(request: Request, form: FormData = Depends(parsed_form
     # The engine answers with the chunking the collection was created with
     body = result.get("body") if isinstance(result.get("body"), dict) else {}
     created = dict(collection_params)
+    # The engine answers with the name it stored; an older one may name none
+    created["collection_name"] = (
+        str(body.get("collection_name") or "").strip() or created["collection_name"]
+    )
+    created["name_cleaned"] = not is_clean_collection_name(code_name)
     created["chunking"] = parse_chunking(
         body.get("chunking")
     ) or collection_params.get("chunking")

@@ -1961,6 +1961,36 @@ function describeModel(select, target) {
   target.textContent = parts.join(" · ");
 }
 
+/* ------------------------------- the name a new collection gets in Milvus */
+// cleanCollectionName / collectionFullName live in collection_name.js
+// (loaded before this file), so the smoke test can run them in node and
+// compare them with core/naming.py of the server.
+
+function initCollectionNamePreview() {
+  if (typeof collectionFullName !== "function") return;
+  document.querySelectorAll("[data-collection-code-name]").forEach((field) => {
+    const preview = document.querySelector("[data-collection-name-preview]");
+    if (!preview) return;
+    const render = () => {
+      const typed = field.value.trim();
+      const name = collectionFullName(field.dataset.username || "", field.value);
+      if (!name || !typed) {
+        preview.textContent = "";
+        preview.hidden = true;
+        return;
+      }
+      preview.textContent = t(
+        "collection_name_preview",
+        { name },
+        "Collection name: {name}"
+      );
+      preview.hidden = false;
+    };
+    field.addEventListener("input", render);
+    render();
+  });
+}
+
 function initCollectionChunking() {
   const form = document.querySelector("[data-collection-form]");
   if (!form) return;
@@ -4507,6 +4537,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initChunkPreview();
   initChunkingMode();
   initCollectionChunking();
+  initCollectionNamePreview();
   initExamples();
   initConditionalFields();
   initFormBusyStates();

@@ -7640,6 +7640,20 @@ input[type="range"]::-moz-range-thumb {
   display: none;
 }
 
+/* A note under a field which says what a value becomes once it is stored */
+.field-hint {
+  margin: var(--space-2) 0 0;
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+/* The name a new collection is created under, in step with the code name
+   field (initCollectionNamePreview in app.js) */
+.collection-name-preview {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
 /* Inline notes under a field: validation error / soft warning */
 .field-msg {
   margin: var(--space-2) 0 0;

@@ -177,7 +177,7 @@
     "identity": "Identity",
     "code_name": "Collection code name",
     "code_name_placeholder": "my-documents",
-    "code_name_hint_html": "The final collection name will be <code>&lt;username&gt;_&lt;code name&gt;</code>.",
+    "code_name_hint_html": "The final collection name will be <code>&lt;username&gt;_&lt;code name&gt;</code>, in lower case: a Milvus collection is named with an identifier, so accents, spaces and punctuation become underscores.",
     "display_name": "Collection display name",
     "display_name_placeholder": "My documents",
     "description": "Collection description",
@@ -225,7 +225,8 @@
     "chunking_too_long": "The chunk is longer than the maximum input of the chosen embedder — make it smaller or pick another model.",
     "chunking_overlap_error": "The overlap must be within 0 and the chunk size (exclusive).",
     "strict_chunking": "Strict chunking",
-    "strict_chunking_desc": "Indexing with values other than the declared ones is refused by the engine (CHUNKING_MISMATCH)."
+    "strict_chunking_desc": "Indexing with values other than the declared ones is refused by the engine (CHUNKING_MISMATCH).",
+    "code_name_cleaned": "Stored under a cleaned name — a Milvus collection is named with an identifier (letters, digits and underscores only)."
   },
   "manage": {
     "title": "SSE - manage collection",
@@ -764,7 +765,8 @@
     "sharing_selected_count": "Selected: {n}",
     "sharing_badge_private": "Private",
     "sharing_badge_org": "Whole organisation",
-    "sharing_badge_users": "Selected ({n})"
+    "sharing_badge_users": "Selected ({n})",
+    "collection_name_preview": "Collection name: {name}"
   },
   "indexing": {
     "title": "Indexing progress",

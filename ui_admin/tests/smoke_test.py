@@ -12,6 +12,8 @@ served by tests/mock_sse_backend.py.
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -1017,6 +1019,183 @@ def check_chunking(client) -> None:
         and 'class="field-slider is-invalid"'
         not in response.text.split('id="panel-add-text"')[0],
         response.text[:300],
+    )
+
+
+def check_collection_naming(client) -> None:
+    """The name a collection is created under: the code name of the form, the
+    login of the user, and the cleaning into an identifier Milvus accepts."""
+    from core.naming import (
+        MILVUS_COLLECTION_NAME_MAX_LENGTH,
+        clean_collection_name,
+        collection_full_name,
+        is_clean_collection_name,
+    )
+
+    check(
+        "the code name becomes a Milvus identifier",
+        clean_collection_name("Moje dokumenty z 2024 (v2)!")
+        == "moje_dokumenty_z_2024_v2"
+        and clean_collection_name("  a__b...  ") == "a_b"
+        and clean_collection_name("ąęó Łśżźć Ź") == "aeo_lszzc_z"
+        and clean_collection_name("2024 raport") == "_2024_raport"
+        and clean_collection_name("!!!") == "",
+        "",
+    )
+    check(
+        "the name is capped at the Milvus limit",
+        len(clean_collection_name("x" * 400)) == MILVUS_COLLECTION_NAME_MAX_LENGTH
+        and len(clean_collection_name("7" * 400)) == MILVUS_COLLECTION_NAME_MAX_LENGTH
+        and clean_collection_name("user_docs_long", max_length=10) == "user_docs",
+        "",
+    )
+    check(
+        "the collection is named after its creator",
+        collection_full_name("jan.kowalski", "Moje dokumenty") == "jan_kowalski_moje_dokumenty"
+        and collection_full_name("user", "docs") == "user_docs"
+        and collection_full_name("", "docs") == "docs"
+        and len(collection_full_name("u" * 300, "docs")) == MILVUS_COLLECTION_NAME_MAX_LENGTH,
+        "",
+    )
+    check(
+        "an identifier is recognised as one",
+        is_clean_collection_name("user_docs")
+        and is_clean_collection_name(" user_docs ")
+        and not is_clean_collection_name("user docs")
+        and not is_clean_collection_name("user-docs")
+        and not is_clean_collection_name(""),
+        "",
+    )
+
+    # The form shows the name while it is typed, and app.js cleans it with the
+    # very same rule (collection_name.js, run in node below)
+    page = client.get("/collections").text
+    check(
+        "the new collection form previews the name and loads the client rule",
+        'data-collection-code-name data-username="user"' in page
+        and 'data-collection-name-preview' in page
+        and '/static/js/collection_name.js' in page,
+        "",
+    )
+
+    node = shutil.which("node")
+    if not node:
+        check("the client rule is compared with the server one", True, "node missing")
+    else:
+        cases = [
+            "Moje dokumenty z 2024 (v2)!",
+            "  a__b...  ",
+            "ąęó Łśżźć Ź",
+            "Straße",
+            "Ünïcodé",
+            "2024 raport",
+            "7" * 400,
+            "x" * 400,
+            "docs.pdf",
+            "",
+            None,
+        ]
+        harness = (
+            "const fs = require('fs');\n"
+            f"eval(fs.readFileSync({str(BASE_DIR / 'app/static/js/collection_name.js')!r}, 'utf8'));\n"
+            "const cases = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+            "console.log(JSON.stringify(cases.map((c) => [\n"
+            "  cleanCollectionName(c[0]),\n"
+            "  collectionFullName(c[1], c[0]),\n"
+            "])));\n"
+        )
+        pairs = [[case, "user"] for case in cases]
+        result = subprocess.run(
+            [node, "-e", harness],
+            input=json.dumps(pairs),
+            capture_output=True,
+            text=True,
+        )
+        try:
+            answered = json.loads(result.stdout)
+        except ValueError:
+            answered = None
+        check(
+            "the client rule is compared with the server one",
+            answered is not None
+            and all(
+                answered[index]
+                == [
+                    clean_collection_name(pair[0]),
+                    collection_full_name("user", pair[0]),
+                ]
+                for index, pair in enumerate(pairs)
+            ),
+            result.stdout[:200] + result.stderr[:200],
+        )
+
+    # --- The form as the engine sees it ----------------------------------- #
+    response = client.post(
+        "/collections/new",
+        data={
+            "collection_name": "Moje dokumenty (v2)!",
+            "collection_display_name": "Moje dokumenty",
+            "embedder_index_type": "HNSW",
+            "embedder_model": "embedder-a",
+            "re_ranker_model": "reranker-a",
+        },
+    )
+    sent = last_request("POST", "api/new_collection").get("body", {})
+    check(
+        "a typed code name is cleaned before it reaches the engine",
+        sent.get("collection_name") == "user_moje_dokumenty_v2",
+        str(sent.get("collection_name")),
+    )
+    check(
+        "the summary shows the stored name and says it was cleaned",
+        response.status_code == 200
+        and "user_moje_dokumenty_v2" in response.text
+        and "Stored under a cleaned name" in response.text,
+        "",
+    )
+
+    # A clean code name is stored as it was typed and carries no note
+    response = client.post(
+        "/collections/new",
+        data={
+            "collection_name": "plain_name",
+            "collection_display_name": "Plain",
+            "embedder_index_type": "HNSW",
+            "embedder_model": "embedder-a",
+            "re_ranker_model": "reranker-a",
+        },
+    )
+    sent = last_request("POST", "api/new_collection").get("body", {})
+    check(
+        "a code name which is already an identifier is left alone",
+        sent.get("collection_name") == "user_plain_name",
+        str(sent.get("collection_name")),
+    )
+    summary = re.search(r'<dl class="kv">.*?</dl>', response.text, re.S)
+    summary = summary.group(0) if summary else ""
+    check(
+        "no cleaning note for a name which needed none",
+        "user_plain_name" in summary
+        and "Stored under a cleaned name" not in summary,
+        summary[:200],
+    )
+
+    # The engine answers with the name it stored; that name is what the page
+    # shows (an older engine may answer with none)
+    response = client.post(
+        "/collections/new",
+        data={
+            "collection_name": "docs",
+            "collection_display_name": "Docs",
+            "embedder_index_type": "HNSW",
+            "embedder_model": "embedder-a",
+            "re_ranker_model": "reranker-a",
+        },
+    )
+    check(
+        "the name the engine stored is the one shown",
+        response.status_code == 200 and "user_docs" in response.text,
+        "",
     )
 
 
@@ -2999,6 +3178,7 @@ def main() -> int:
         )
 
         check_chunking(client)
+        check_collection_naming(client)
         check_indexing(client)
         check_upload_metadata(client)
 

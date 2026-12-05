@@ -13,6 +13,11 @@ from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
+# The rule of the engine (sse_api/data/core/naming.py): a collection is named
+# in Milvus with an identifier, so POST new_collection cleans what it was
+# given and answers with the name it stored.
+from core.naming import clean_collection_name
+
 VALID_CREDENTIALS = {"user": "pass"}
 
 MOCK_CHATS = {
@@ -1347,6 +1352,9 @@ class MockHandler(BaseHTTPRequestHandler):
                 _ok(
                     {
                         "collection_id": 7,
+                        "collection_name": clean_collection_name(
+                            body.get("collection_name")
+                        ),
                         "chunking": chunking,
                         "strict_chunking": strict,
                     }
