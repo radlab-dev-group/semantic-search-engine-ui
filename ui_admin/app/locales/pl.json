@@ -354,7 +354,25 @@
     "preview_error": "Silnik nie zwrócił treści tego dokumentu (GET api/document_content). Dokument może wciąż czekać na indeksowanie, albo silnik nie udostępnia podglądu całych dokumentów.",
     "preview_truncated": "Pokazano pierwsze {n} znaków dokumentu — pobierz plik .txt, żeby przeczytać całą treść.",
     "preview_partial": "Silnik odczytał pierwsze {shown} z {total} stron dokumentu — pobierz plik .txt, żeby przeczytać całą treść.",
-    "add_text_queued": "Tekst został dodany do kolejki indeksowania — postęp zobaczysz w zakładce Dokumenty."
+    "add_text_queued": "Tekst został dodany do kolejki indeksowania — postęp zobaczysz w zakładce Dokumenty.",
+    "details_eyebrow": "Szczegóły kolekcji",
+    "details_heading": "Nazwa i opis",
+    "details_desc": "To, co człowiek czyta zamiast nazwy technicznej kolekcji; zmienić je może wyłącznie jej właściciel.",
+    "details_name": "Nazwa wyświetlana",
+    "details_name_placeholder": "Moje dokumenty",
+    "details_name_hint": "Pokazuje się na karcie kolekcji, w przełączniku i nad listą dokumentów; nie może być pusta.",
+    "details_technical_name": "Nazwa techniczna",
+    "details_name_locked": "Nazwa techniczna jest zarazem nazwą kolekcji w Milvus, więc po jej utworzeniu się nie zmienia — zmiana oznaczałaby odtworzenie wszystkich wektorów.",
+    "details_description": "Opis",
+    "details_description_placeholder": "Krótki opis kolekcji ...",
+    "details_submit": "Zapisz szczegóły",
+    "details_saving": "Zapisywanie…",
+    "details_saved": "Zapisano szczegóły kolekcji.",
+    "details_error": "Nie udało się zapisać szczegółów kolekcji.",
+    "details_not_owner": "Szczegóły kolekcji może zmieniać wyłącznie jej właściciel.",
+    "details_name_required": "Nazwa wyświetlana nie może być pusta.",
+    "details_name_too_long": "Nazwa wyświetlana ma co najwyżej {limit} znaków.",
+    "details_description_too_long": "Opis ma co najwyżej {limit} znaków."
   },
   "upload": {
     "title": "SSE - wgrywanie dokumentów",
@@ -822,7 +840,9 @@
     "sharing_badge_private": "Prywatna",
     "sharing_badge_org": "Cała organizacja",
     "sharing_badge_users": "Wybrani ({n})",
-    "collection_name_preview": "Nazwa kolekcji: {name}"
+    "collection_name_preview": "Nazwa kolekcji: {name}",
+    "collection_details_saving": "Zapisywanie…",
+    "collection_details_error": "Nie udało się zapisać szczegółów kolekcji."
   },
   "indexing": {
     "title": "Postęp indeksowania",

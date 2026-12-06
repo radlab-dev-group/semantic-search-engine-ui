@@ -41,7 +41,7 @@ Konfiguracja hostów/endpointów backendu znajduje się w pliku `configs/ui-conf
 | `GET /home` | Strona główna z opisem projektu i schematem pipeline'u RAG |
 | `GET/POST /login`, `GET /logout` | Logowanie użytkownika (token Django `Authorization: Token ...`) i wylogowanie |
 | `GET /collections`, `POST /collections/new`, `POST /collections/delete` | **Baza wiedzy → Kolekcje**: lista kolekcji (`GET api/collections`, z chunkingiem z `metadata_json`), tworzenie nowej kolekcji (`api/embedders` / `api/rerankers` z `models_info`, `api/filter_options` → `chunking_defaults`, opcjonalne `chunking` + `strict_chunking` w `POST api/new_collection`; nazwa kolekcji powstaje z nazwy kodowej i loginu, `core/naming.py`) oraz usuwanie kolekcji (`POST api/delete_collection`) |
-| `GET /collections/manage`, `POST /collections/manage/delete-*` | **Baza wiedzy → Dokumenty**: lista dokumentów kolekcji, usuwanie dokumentów (`api/delete_documents`), usuwanie chunków tekstu (`api/delete_texts`), włączanie/wyłączanie dokumentów w wyszukiwaniu (`POST /collections/manage/visibility` → `api/set_documents_use_in_search`) oraz usuwanie kolekcji |
+| `GET /collections/manage`, `POST /collections/manage/details`, `POST /collections/manage/delete-*` | **Baza wiedzy → Dokumenty**: lista dokumentów kolekcji, nazwa wyświetlana i opis (`POST /collections/manage/details` → `api/update_collection`), usuwanie dokumentów (`api/delete_documents`), usuwanie chunków tekstu (`api/delete_texts`), włączanie/wyłączanie dokumentów w wyszukiwaniu (`POST /collections/manage/visibility` → `api/set_documents_use_in_search`) oraz usuwanie kolekcji |
 | `GET /collections/documents/preview` | **Baza wiedzy → Dokumenty → Podgląd**: cała treść jednego dokumentu w osobnym oknie (`GET api/document_content`); `?download=1` zwraca ten tekst jako plik `.txt` |
 | `GET/POST /documents/upload`, `POST /collections/manage/add-text` | **Baza wiedzy → Dodaj treść**: upload plików (`pdf/docx/txt/html/md/zip`) z opcjami indeksowania albo wklejenie surowego tekstu (`api/add_and_index_texts`); klucze chunkingu w `indexing_options` są opcjonalne (domyślnie ustawienia kolekcji), błędy `000005_DATA` / `000006_DATA` wracają na formularz |
 | `GET /collections/indexing-status` | **Baza wiedzy → Indeksacja**: JSON z postępem indeksacji (`api/indexing_status`) — liczniki najnowszego zadania kolekcji (albo zadania o danym `job_id`), dokumenty z ich statusami i ile dokumentów wciąż czeka; czyta go panel postępu i `app.js` |
@@ -78,6 +78,19 @@ Konfiguracja hostów/endpointów backendu znajduje się w pliku `configs/ui-conf
   po utworzeniu kolekcji mówi, gdy nazwę trzeba było wyczyścić. Nazwy
   istniejącej kolekcji nie zmienia się — razem z nią zmienić musiałyby się
   wszystkie wektory — więc po jej stronie zostają nazwa wyświetlana i opis.
+- **Nazwa i opis kolekcji** (`POST /collections/manage/details`): karta „Nazwa i
+  opis” na górze panelu bocznego strony dokumentów zmienia to, co człowiek
+  czyta na kolekcji — nazwę wyświetlaną i opis (silnik: `POST api/update_collection`,
+  ścieżka do nadpisania kluczem `update_collection` w pliku konfiguracyjnym). Do
+  silnika lecą tylko teksty, które formularz niósł: pusty opis kasuje opis, a
+  nazwa wyświetlana nie może być pusta. Nazwa techniczna stoi obok, tylko do
+  odczytu — to zarazem nazwa kolekcji w Milvus. Limity silnika
+  (`MAX_COLLECTION_DISPLAY_NAME_LENGTH` = 200 i
+  `MAX_COLLECTION_DESCRIPTION_LENGTH` = 4000 w `core/constants.py`) są
+  pilnowane przed wysłaniem, a `app.js` (`initCollectionDetails`) wysyła
+  formularz jako JSON, więc dokumenty zostają na miejscu; bez JS wraca cała
+  strona z komunikatem i wpisanymi tekstami. Zmieniać je może wyłącznie
+  właściciel kolekcji — kolekcja tylko udostępniona odpowiada jak nieznana.
 - `GET /lang/{pl|en}?next=/sciezka` — przełącza język interfejsu (ciasteczko
   `sse_lang`, rok ważności) i wraca na stronę `next` (tylko ścieżki lokalne).
 - `GET /search/history/{query_response_id}` — wyszukiwanie z historii: pytanie,
@@ -303,7 +316,9 @@ podobieństwa teal → fiolet → magenta, używany m.in. w paskach `score`.
     suwaki stają na `DEFAULT_MAX_TOKENS_IN_CHUNK` / `DEFAULT_OVERLAP_TOKENS`,
     ale dopóki ich nie ruszysz, do silnika nadal nic nie jest wysyłane.
   - **Dokumenty**: lista z filtrem i zaznaczaniem wielu pozycji, obok panel
-    usuwania chunków po ID i strefa usunięcia kolekcji. Przy każdym dokumencie,
+    usuwania chunków po ID i strefa usunięcia kolekcji, a na górze panelu
+    bocznego karta „Nazwa i opis” (nazwa wyświetlana i opis; nazwa techniczna
+    obok nich, nie do zmiany). Przy każdym dokumencie,
     obok kosza, jest przełącznik „W wyszukiwaniu” (`use_in_search`): wyłączony
     dokument zostaje w kolekcji (teksty i wektory), ale silnik go nie
     przeszukuje i nie ma go w filtrach wyszukiwarki. Przełącznik działa bez
@@ -460,13 +475,15 @@ przesuwa kolekcję o jeden dokument na każde pytanie o status), trasę JSON
 zachowanie stron, gdy silnik nie ma `api/indexing_status`. Osobny blok sprawdza
 podgląd całego dokumentu: link w wierszu listy, treść z
 `api/document_content` (tekst i strony), pobranie `.txt`, dokument bez treści,
-odmowę silnika i przycięcie długich tekstów. Nie wymaga prawdziwego backendu
-ani bazy wektorów.
+odmowę silnika i przycięcie długich tekstów. Ostatni blok sprawdza jeszcze
+zmianę nazwy wyświetlanej i opisu kolekcji: kartę na stronie dokumentów, trasę
+JSON i formularz, wysyłanie tylko podanych tekstów oraz odmowy przed silnikiem.
+Nie wymaga prawdziwego backendu ani bazy wektorów.
 
 ```bash
 cd ui_admin
 .venv/bin/pip install httpx            # zależność testowa
-.venv/bin/python tests/smoke_test.py     # ~300 checków, wyjście != 0 przy porażce
+.venv/bin/python tests/smoke_test.py     # ~310 checków, wyjście != 0 przy porażce
 ```
 
 ## Struktura katalogów
@@ -497,5 +514,7 @@ ui_admin/
 │   │   └── partials/      # search_params.html, table.html, messages.html, stepper.html, kb_header.html
 │   └── static/
 │       ├── css/style.css
-│       └── js/app.js
+│       ├── js/app.js
+│       └── js/collection_name.js # nazwa kolekcji -> identyfikator Milvus
+│                                 # (bez DOM-u, porównywana z Pythonem)
 ```

@@ -11,6 +11,7 @@
       "ep": {
         "login": "api/login",
         "new_collection": "api/new_collection",
+        "update_collection": "api/update_collection",
         "collections": "api/collections",
         "generative_models": "api/generative_models",
         "embedders": "api/embedders",

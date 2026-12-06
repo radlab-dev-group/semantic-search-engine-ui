@@ -354,6 +354,9 @@ SHARING_ERROR_CODES = {
     "000002___chat": "not_owner",
     "COLLECTION_NOT_FOUND": "not_owner",
 }
+# An edit of a collection is owner-only, so the engine reports a collection
+# which is merely shared with the caller (and an unknown name) the same way
+COLLECTION_NOT_OWNED_CODES = frozenset({"000002___chat", "COLLECTION_NOT_FOUND"})
 
 
 def is_read_only_error(result) -> bool:
@@ -382,6 +385,29 @@ def sharing_error_info(result) -> dict | None:
             msg = str(error.get("message") or error.get("msg") or "").strip()
             return {"code": mapped, "message": msg}
     return None
+
+
+def collection_details_error(result, t) -> tuple[str, int]:
+    """Why ``POST update_collection`` was refused: the message shown to the
+    person and the HTTP status of the JSON answer.
+
+    The engine answers with a message in the language of the caller, which is
+    the better text for a refused text; a collection which is not owned comes
+    back as "does not exist" though, so it is answered with a message of the
+    UI which says what happened.
+    """
+    if isinstance(result, dict):
+        for error in result.get("errors") or []:
+            if not isinstance(error, dict):
+                continue
+            code = str(error.get("error_code") or error.get("code") or "").strip()
+            if code in COLLECTION_NOT_OWNED_CODES:
+                return t("manage.details_not_owner"), 403
+            message = str(error.get("message") or error.get("msg") or "").strip()
+            if message:
+                return message, 400
+            break
+    return t("manage.details_error"), 400
 
 
 def parse_indexing_options(form: FormData) -> dict:
@@ -1877,6 +1903,132 @@ def manage_collection_page(request: Request):
         request,
         "manage_collection.html",
         request.query_params.get("collection_name", ""),
+    )
+
+
+def collection_details_form(form: FormData) -> dict:
+    """The two editable texts of the details card of the manage page.
+
+    A field the form did not carry is ``None`` and the engine leaves that text
+    alone; a field it carried empty was sent empty, which for the description
+    clears it and for the display name is refused (a collection which has no
+    display name of its own is read under its technical name).
+    """
+
+    def text(key: str) -> str | None:
+        raw = form.get(key)
+        return None if raw is None else str(raw).strip()
+
+    return {
+        "display_name": text("collection_display_name"),
+        "description": text("collection_description"),
+    }
+
+
+@app.post("/collections/manage/details", include_in_schema=False)
+def manage_collection_details_submit(
+    request: Request, form: FormData = Depends(parsed_form)
+):
+    """Change what a collection is read under: its display name and its
+    description.
+
+    The technical name is not one of them - it is the name of the collection
+    in Milvus as well, so renaming it would mean recreating every vector - so
+    only the two texts of the card reach the engine (``POST
+    api/update_collection``). app.js sends the form as JSON and keeps the page
+    as it is; without JS the page comes back with a message and with the texts
+    as they were typed.
+    """
+    wants_json = "application/json" in request.headers.get("accept", "")
+    redirect = require_login(request)
+    if redirect is not None:
+        if wants_json:
+            return JSONResponse({"status": False, "login": True}, status_code=401)
+        return redirect
+
+    token = get_token(request)
+    t = translator(request)
+    collection_name = (form.get("collection_name") or "").strip()
+    if not collection_name:
+        if wants_json:
+            return JSONResponse(
+                {"status": False, "error": t("manage.details_error")},
+                status_code=400,
+            )
+        return RedirectResponse(url="/collections/manage", status_code=303)
+
+    details = collection_details_form(form)
+
+    def refused(message: str, status_code: int = 400):
+        """The reason, answered as JSON or with the page and the typed texts."""
+        if wants_json:
+            return JSONResponse(
+                {"status": False, "error": message}, status_code=status_code
+            )
+        return render_kb_page(
+            request,
+            "manage_collection.html",
+            collection_name,
+            error=message,
+            details_error=message,
+            details_draft=details,
+        )
+
+    # The ceilings of the engine, checked here so that a text which is too
+    # long is not sent only to be answered with "invalid parameters"
+    name = details["display_name"]
+    description = details["description"]
+    if name is not None:
+        if not name:
+            return refused(t("manage.details_name_required"))
+        if len(name) > constants.MAX_COLLECTION_DISPLAY_NAME_LENGTH:
+            return refused(
+                t(
+                    "manage.details_name_too_long",
+                    limit=constants.MAX_COLLECTION_DISPLAY_NAME_LENGTH,
+                )
+            )
+    if (
+        description is not None
+        and len(description) > constants.MAX_COLLECTION_DESCRIPTION_LENGTH
+    ):
+        return refused(
+            t(
+                "manage.details_description_too_long",
+                limit=constants.MAX_COLLECTION_DESCRIPTION_LENGTH,
+            )
+        )
+
+    result = sse_api_engine.update_collection(
+        token=token,
+        collection_name=collection_name,
+        display_name=name,
+        description=description,
+        lang=t.lang,
+    )
+    if not (isinstance(result, dict) and result.get("status")):
+        message, status_code = collection_details_error(result, t)
+        return refused(message, status_code)
+
+    body = result.get("body") if isinstance(result.get("body"), dict) else {}
+    message = t("manage.details_saved")
+    if wants_json:
+        return JSONResponse(
+            {
+                "status": True,
+                "message": message,
+                "collection_name": collection_name,
+                # What the engine stores, which is what the page shows from
+                # then on (an older engine may answer with nothing)
+                "display_name": str(body.get("display_name") or name or "").strip(),
+                "description": str(body.get("description") or ""),
+            }
+        )
+    return render_kb_page(
+        request,
+        "manage_collection.html",
+        collection_name,
+        success=message,
     )
 
 

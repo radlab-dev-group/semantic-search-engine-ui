@@ -52,3 +52,10 @@ INDEXING_POLL_TIMEOUT_MS = 30 * 60 * 1000
 # most this many characters, so that a huge document does not freeze the
 # browser. The .txt download always carries the whole content instead.
 DOCUMENT_PREVIEW_MAX_CHARS = 200_000
+
+# The two texts of a collection an owner may edit (POST api/update_collection,
+# the card of the manage page). Mirrors MAX_COLLECTION_DISPLAY_NAME_LENGTH /
+# MAX_COLLECTION_DESCRIPTION_LENGTH of the engine; the form caps its fields
+# with them so that a longer text is not sent only to be refused.
+MAX_COLLECTION_DISPLAY_NAME_LENGTH = 200
+MAX_COLLECTION_DESCRIPTION_LENGTH = 4000

@@ -2962,6 +2962,78 @@ function initCollectionSharing() {
   });
 }
 
+/* ------------------------- the name and the description of a collection */
+// The details card of the manage page. The form is sent as JSON, so the
+// documents of the collection stay where they are while the two texts are
+// saved; the heading of the card above follows the display name afterwards.
+// Without JS the very same route answers with the whole page.
+function initCollectionDetails() {
+  document.querySelectorAll("[data-collection-details-form]").forEach((form) => {
+    const feedback = form.querySelector("[data-details-feedback]");
+    const submitBtn = form.querySelector("[data-details-submit]");
+    const heading = document.querySelector("[data-doc-heading]");
+    const defaultLabel = submitBtn ? submitBtn.textContent.trim() : "";
+    const failure = () =>
+      t(
+        "collection_details_error",
+        {},
+        "The details of the collection were not saved."
+      );
+
+    const setFeedback = (message, kind) => {
+      if (!feedback) return;
+      feedback.textContent = message || "";
+      feedback.hidden = !message;
+      feedback.classList.toggle("field-msg--error", kind === "error");
+      feedback.classList.toggle("field-msg--ok", kind === "ok");
+    };
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (form.dataset.busy === "true") return;
+
+      form.dataset.busy = "true";
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent =
+          submitBtn.dataset.loadingLabel ||
+          t("collection_details_saving", {}, "Saving…");
+      }
+      setFeedback("", "");
+
+      try {
+        const response = await fetch(form.action, {
+          method: "POST",
+          body: new FormData(form),
+          headers: { Accept: "application/json" },
+          credentials: "same-origin",
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (response.status === 401 || payload.login) {
+          window.location.href = "/login";
+          return;
+        }
+        if (!response.ok || !payload.status) {
+          throw new Error(payload.error || failure());
+        }
+        // What the engine stores is what the page shows from now on
+        if (heading && payload.display_name) {
+          heading.textContent = payload.display_name;
+        }
+        setFeedback(payload.message || "", "ok");
+      } catch (err) {
+        setFeedback(err.message || failure(), "error");
+      } finally {
+        form.dataset.busy = "false";
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = defaultLabel;
+        }
+      }
+    });
+  });
+}
+
 /* ------------------------------------------------- indexing progress */
 // The engine indexes a document at a time, in a Celery queue when it runs one
 // (ENV_USE_CELERY=1) or inside the upload request otherwise; both modes report
@@ -4557,6 +4629,7 @@ document.addEventListener("DOMContentLoaded", () => {
   initDocList();
   initDocVisibility();
   initCollectionSharing();
+  initCollectionDetails();
   initIndexingStatus();
   initAutosubmit();
   initDismiss();

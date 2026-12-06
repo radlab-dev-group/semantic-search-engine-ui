@@ -163,6 +163,10 @@ class SemanticSearchEngineAPI(BaseApiInterface):
             self.new_collection = api_config.semantic_search_engine_endpoints[
                 "new_collection"
             ]
+            # Newer endpoint: an older configuration file does not list it
+            self.update_collection = api_config.semantic_search_engine_endpoints.get(
+                "update_collection", "api/update_collection"
+            )
             self.list_collections = api_config.semantic_search_engine_endpoints[
                 "collections"
             ]
@@ -292,6 +296,38 @@ class SemanticSearchEngineAPI(BaseApiInterface):
             data=data,
         )
         return response
+
+    def update_collection(
+        self,
+        token: str,
+        collection_name: str,
+        display_name: str | None = None,
+        description: str | None = None,
+        lang: str | None = None,
+    ):
+        """Edit what a person reads on a collection (``POST update_collection``).
+
+        The engine changes exactly the texts it is given, so a value sent as
+        ``None`` is left alone and an empty description clears it (an empty
+        display name is refused - a collection without one is read under its
+        technical name). Only the owner may edit them; the technical
+        ``collection_name`` names the collection in Milvus as well and never
+        changes. ``lang`` selects the language of the error messages.
+        """
+        payload: dict = {"collection_name": collection_name}
+        if display_name is not None:
+            payload["collection_display_name"] = display_name
+        if description is not None:
+            payload["collection_description"] = description
+        if lang:
+            payload["lang"] = lang
+        return self.general_call_post(
+            token=token,
+            api_call_url=self._api_host,
+            api_function=self._engine_ep.update_collection,
+            params=None,
+            json_data=payload,
+        )
 
     def upload_files(
         self,

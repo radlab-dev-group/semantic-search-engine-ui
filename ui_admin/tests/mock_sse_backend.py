@@ -669,6 +669,70 @@ def _save_collection_options(body):
     )
 
 
+# The ceilings an edit of the details of a collection may carry
+# (MAX_COLLECTION_DISPLAY_NAME_LENGTH / MAX_COLLECTION_DESCRIPTION_LENGTH of
+# the engine). The technical name of a collection is not among them: it is the
+# name of the collection in Milvus as well and does not change after the
+# collection is created.
+MAX_COLLECTION_DISPLAY_NAME_LENGTH = 200
+MAX_COLLECTION_DESCRIPTION_LENGTH = 4000
+
+
+def _update_collection(body):
+    """POST update_collection: the display name and the description.
+
+    The engine looks the collection up by its owner, so a collection which is
+    merely shared with the caller comes back as not found; a text is changed
+    only when it was sent, and an empty description clears it.
+    """
+    name = body.get("collection_name")
+    collection = next((c for c in COLLECTIONS if c["name"] == name), None)
+    invalid = {
+        "status": False,
+        "errors": [{"error_code": "e__data_502", "message": "Invalid parameters!"}],
+    }
+    if collection is None or collection.get("is_owner", True) is False:
+        return {
+            "status": False,
+            "errors": [
+                {
+                    "error_code": "000002___chat",
+                    "message": "Given collection does not exist!",
+                }
+            ],
+        }
+
+    display_name = body.get("collection_display_name")
+    description = body.get("collection_description")
+    if display_name is None and description is None:
+        return invalid
+    if display_name is not None:
+        display_name = str(display_name).strip()
+        # A collection without a display name is read under its technical one,
+        # but an edit may not empty the field which holds it
+        if (
+            not display_name
+            or len(display_name) > MAX_COLLECTION_DISPLAY_NAME_LENGTH
+        ):
+            return invalid
+    if description is not None:
+        description = str(description).strip()
+        if len(description) > MAX_COLLECTION_DESCRIPTION_LENGTH:
+            return invalid
+
+    if display_name is not None:
+        collection["display_name"] = display_name
+    if description is not None:
+        collection["description"] = description
+    return _ok(
+        {
+            "collection_name": name,
+            "display_name": collection.get("display_name") or "",
+            "description": collection.get("description") or "",
+        }
+    )
+
+
 # GET filter_options: what the engine uses for an undeclared collection
 CHUNKING_DEFAULTS = {"max_tokens_in_chunk": 500, "number_of_overlap_tokens": 0}
 
@@ -1519,6 +1583,8 @@ class MockHandler(BaseHTTPRequestHandler):
             return self._send(_save_collection_options(body))
         if ep == "set_collection_sharing":
             return self._send(_save_collection_sharing(body))
+        if ep == "update_collection":
+            return self._send(_update_collection(body))
         if ep == "set_documents_use_in_search":
             names = body.get("documents[]") or []
             found = [name for name in names if name in DOCUMENTS_IN_SEARCH]

@@ -2392,6 +2392,333 @@ def check_collection_sharing(client) -> None:
         COLLECTIONS[:] = original
 
 
+DETAILS_KEYS = (
+    "manage.details_eyebrow",
+    "manage.details_heading",
+    "manage.details_desc",
+    "manage.details_name",
+    "manage.details_name_placeholder",
+    "manage.details_name_hint",
+    "manage.details_technical_name",
+    "manage.details_name_locked",
+    "manage.details_description",
+    "manage.details_description_placeholder",
+    "manage.details_submit",
+    "manage.details_saving",
+    "manage.details_saved",
+    "manage.details_error",
+    "manage.details_not_owner",
+    "manage.details_name_required",
+    "manage.details_name_too_long",
+    "manage.details_description_too_long",
+    "js.collection_details_saving",
+    "js.collection_details_error",
+)
+
+
+def check_collection_details(client) -> None:
+    """The display name and the description of a collection: the card of the
+    manage page, POST /collections/manage/details and the engine call behind it
+    (POST api/update_collection). The technical name is the name of the
+    collection in Milvus as well, so it is shown and never edited."""
+    import copy
+
+    from core import constants, i18n
+    from server import collection_details_error
+
+    def update_collection_calls() -> int:
+        return sum(
+            1
+            for entry in REQUEST_LOG
+            if entry["method"] == "POST"
+            and entry["path"].endswith("api/update_collection")
+        )
+
+    def details_card(html: str) -> str:
+        chunks = html.split('id="collection-details"')
+        return chunks[1].split("</section>")[0] if len(chunks) > 1 else ""
+
+    original = copy.deepcopy(COLLECTIONS)
+    try:
+        # 1. The card of the owner: the two editable texts, the ceilings of the
+        #    engine on their fields and the technical name read next to them
+        manage = client.get("/collections/manage?collection_name=user_col").text
+        card = details_card(manage)
+        technical_name = '<dd class="mono">user_col</dd>'
+        check(
+            "the manage page carries the details card of the collection",
+            'action="/collections/manage/details"' in card
+            and "data-collection-details-form" in card
+            and 'name="collection_display_name"' in card
+            and 'name="collection_description"' in card
+            and 'value="Moje dokumenty"' in card
+            and "Kolekcja użytkownika" in card
+            and technical_name in card
+            and ">Technical name</dt>" in card
+            and f'maxlength="{constants.MAX_COLLECTION_DISPLAY_NAME_LENGTH}"' in card
+            and f'maxlength="{constants.MAX_COLLECTION_DESCRIPTION_LENGTH}"' in card,
+            card[:400],
+        )
+
+        # 2. Both texts as JSON: what reached the engine and what came back
+        response = client.post(
+            "/collections/manage/details",
+            data={
+                "collection_name": "user_col",
+                "collection_display_name": "Moje dokumenty (2026)",
+                "collection_description": "Umowy i faktury za 2026 rok.",
+            },
+            headers={"Accept": "application/json"},
+        )
+        payload = response.json()
+        sent = last_request("POST", "api/update_collection").get("body", {})
+        check(
+            "the details are saved with update_collection and shown afterwards",
+            response.status_code == 200
+            and payload.get("status") is True
+            and payload.get("display_name") == "Moje dokumenty (2026)"
+            and payload.get("description") == "Umowy i faktury za 2026 rok."
+            and payload.get("message") == "The details of the collection were saved."
+            and sent.get("collection_name") == "user_col"
+            and sent.get("collection_display_name") == "Moje dokumenty (2026)"
+            and sent.get("collection_description") == "Umowy i faktury za 2026 rok."
+            and sent.get("lang") in ("en", "pl")
+            and "Moje dokumenty (2026)" in client.get("/collections").text,
+            f"{str(payload)[:200]} {str(sent)[:200]}",
+        )
+
+        # 3. A text the form did not carry is left alone; an empty description
+        #    clears the one which was there
+        response = client.post(
+            "/collections/manage/details",
+            data={"collection_name": "user_col", "collection_description": ""},
+            headers={"Accept": "application/json"},
+        )
+        payload = response.json()
+        sent = last_request("POST", "api/update_collection").get("body", {})
+        check(
+            "only the texts which were given are sent",
+            response.status_code == 200
+            and payload.get("display_name") == "Moje dokumenty (2026)"
+            and payload.get("description") == ""
+            and "collection_display_name" not in sent
+            and sent.get("collection_description") == ""
+            and "No description" in client.get("/collections").text,
+            f"{str(payload)[:200]} {str(sent)[:200]}",
+        )
+
+        # 4. The same route without JS: the page comes back with the message
+        #    and with the texts as they are stored
+        response = client.post(
+            "/collections/manage/details",
+            data={
+                "collection_name": "user_col",
+                "collection_display_name": "Moje dokumenty",
+                "collection_description": "Kolekcja użytkownika",
+            },
+        )
+        card = details_card(response.text)
+        check(
+            "the form without JS comes back with the saved texts",
+            response.status_code == 200
+            and "The details of the collection were saved." in response.text
+            and 'value="Moje dokumenty"' in card
+            and "Kolekcja użytkownika" in card,
+            card[:400],
+        )
+
+        # 5. Refused before the engine: an empty display name and one over the
+        #    ceiling of the engine (the field carries maxlength for a browser,
+        #    a hand-written request has to be turned away as well)
+        before = update_collection_calls()
+        name_limit = constants.MAX_COLLECTION_DISPLAY_NAME_LENGTH
+        blank = client.post(
+            "/collections/manage/details",
+            data={
+                "collection_name": "user_col",
+                "collection_display_name": "   ",
+                "collection_description": "Opis zostaje wpisany.",
+            },
+            headers={"Accept": "application/json"},
+        )
+        too_long = client.post(
+            "/collections/manage/details",
+            data={
+                "collection_name": "user_col",
+                "collection_display_name": "x"
+                * (constants.MAX_COLLECTION_DISPLAY_NAME_LENGTH + 1),
+            },
+            headers={"Accept": "application/json"},
+        )
+        check(
+            "an empty display name is refused before the engine is called",
+            blank.status_code == 400
+            and blank.json().get("error") == "The display name cannot be empty."
+            and update_collection_calls() == before,
+            str(blank.text)[:200],
+        )
+        check(
+            "a display name over the ceiling of the engine is refused",
+            too_long.status_code == 400
+            and too_long.json().get("error")
+            == f"The display name is at most {name_limit} characters long."
+            and update_collection_calls() == before,
+            str(too_long.text)[:200],
+        )
+
+        # 6. The refused edit comes back with what was typed, not with the
+        #    stored texts
+        response = client.post(
+            "/collections/manage/details",
+            data={
+                "collection_name": "user_col",
+                "collection_display_name": "   ",
+                "collection_description": "Opis zostaje wpisany.",
+            },
+        )
+        card = details_card(response.text)
+        check(
+            "a refused edit comes back with the texts which were typed",
+            "The display name cannot be empty." in card
+            and re.search(r'name="collection_display_name"\s+value=""', card)
+            and "Opis zostaje wpisany." in card,
+            card[:400],
+        )
+
+        # 7. The engine refuses a collection which is not owned by the caller,
+        #    however it is named there
+        COLLECTIONS.append(
+            {
+                "name": "jan_shared_details",
+                "display_name": "Kolekcja-Jana",
+                "description": "Udostępniona bez prawa edycji",
+                "created_on": "2026-03-01T10:00:00Z",
+                "owner": "jan_kowalski",
+                "is_owner": False,
+                "can_edit": False,
+                "sharing": {
+                    "scope": "organisation",
+                    "shared_with_organisation": True,
+                    "shared_users": [],
+                    "shared_users_count": 0,
+                    "shared_groups": [],
+                    "permission": "read",
+                },
+            }
+        )
+        unknown = client.post(
+            "/collections/manage/details",
+            data={"collection_name": "no_such_col", "collection_description": "X"},
+            headers={"Accept": "application/json"},
+        )
+        shared = client.post(
+            "/collections/manage/details",
+            data={
+                "collection_name": "jan_shared_details",
+                "collection_display_name": "Podrobiona nazwa",
+            },
+            headers={"Accept": "application/json"},
+        )
+        owner_only = "Only the owner of the collection can change its details."
+        check(
+            "an unknown or shared collection is answered with the owner message",
+            unknown.status_code == 403
+            and unknown.json().get("error") == owner_only
+            and shared.status_code == 403
+            and shared.json().get("error") == owner_only,
+            f"{str(unknown.text)[:200]} {str(shared.text)[:200]}",
+        )
+        shared_page = client.get(
+            "/collections/manage?collection_name=jan_shared_details"
+        ).text
+        check(
+            "a collection which is only shared with the caller has no details card",
+            'id="collection-sharing"' in shared_page
+            and "collection-details" not in shared_page,
+            shared_page[:300],
+        )
+
+        # 8. The refusal of the engine, as the route reads it
+        translator = i18n.Translator("en")
+        check(
+            "the refusal of the engine becomes a message of the interface",
+            collection_details_error(
+                {
+                    "errors": [
+                        {
+                            "error_code": "e__data_502",
+                            "message": "Invalid parameters!",
+                        }
+                    ]
+                },
+                translator,
+            )
+            == ("Invalid parameters!", 400)
+            and collection_details_error(
+                {
+                    "errors": [
+                        {
+                            "error_code": "000002___chat",
+                            "message": "Given collection does not exist!",
+                        }
+                    ]
+                },
+                translator,
+            )
+            == (owner_only, 403)
+            and collection_details_error({"status": False}, translator)
+            == ("The details of the collection were not saved.", 400),
+            "",
+        )
+
+        # 9. The endpoint is configured and the texts exist in both languages
+        shipped = json.loads(
+            (BASE_DIR / "configs/ui-configuration.json").read_text(encoding="utf-8")
+        )
+        check(
+            "update_collection is read from the configuration",
+            shipped["api_hosts"]["semantic_search_engine"]["ep"].get(
+                "update_collection"
+            )
+            == "api/update_collection"
+            and server.sse_api_engine._engine_ep.update_collection
+            == "api/update_collection",
+            "",
+        )
+        en, pl = i18n.catalog("en"), i18n.catalog("pl")
+        check(
+            "the details texts exist in both languages",
+            all(
+                isinstance(en.get(key), str)
+                and en[key]
+                and isinstance(pl.get(key), str)
+                and pl[key]
+                and en[key] != pl[key]
+                for key in DETAILS_KEYS
+            ),
+            str([key for key in DETAILS_KEYS if key not in en or key not in pl]),
+        )
+
+        # 10. Unauthenticated JSON request -> 401
+        with TestClient(server.app) as anon:
+            anon_resp = anon.post(
+                "/collections/manage/details",
+                data={
+                    "collection_name": "user_col",
+                    "collection_display_name": "Podrobiona nazwa",
+                },
+                headers={"Accept": "application/json"},
+            )
+            check(
+                "the details endpoint requires authentication",
+                anon_resp.status_code == 401
+                and anon_resp.json().get("login") is True,
+                str(anon_resp.status_code),
+            )
+    finally:
+        COLLECTIONS[:] = original
+
+
 def main() -> int:
     with TestClient(server.app) as client:
         # --- Login page / auth guard --------------------------------------- #
@@ -4166,6 +4493,9 @@ def main() -> int:
 
         # --- Sharing a collection within the organisation -------------------- #
         check_collection_sharing(client)
+
+        # --- The name and the description of a collection -------------------- #
+        check_collection_details(client)
 
         response = client.get("/logout", follow_redirects=False)
         check(

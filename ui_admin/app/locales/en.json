@@ -330,7 +330,25 @@
     "preview_error": "The engine did not return the content of this document (GET api/document_content). It may still be waiting for indexing, or the engine does not offer a preview of whole documents.",
     "preview_truncated": "The first {n} characters of the document are shown — download the .txt file to read all of it.",
     "preview_partial": "The engine read the first {shown} of {total} pages of the document — download the .txt file to read all of it.",
-    "add_text_queued": "The text was queued for indexing — see the progress in the Documents tab."
+    "add_text_queued": "The text was queued for indexing — see the progress in the Documents tab.",
+    "details_eyebrow": "Collection details",
+    "details_heading": "Name and description",
+    "details_desc": "What a person reads instead of the technical name of the collection; its owner is the one who changes them.",
+    "details_name": "Display name",
+    "details_name_placeholder": "My documents",
+    "details_name_hint": "Shown on the collection card, in the switcher and above the list of documents; it cannot be empty.",
+    "details_technical_name": "Technical name",
+    "details_name_locked": "The technical name names the collection in Milvus as well, so it does not change once the collection exists — renaming it would mean recreating every vector.",
+    "details_description": "Description",
+    "details_description_placeholder": "Short description of the collection ...",
+    "details_submit": "Save the details",
+    "details_saving": "Saving…",
+    "details_saved": "The details of the collection were saved.",
+    "details_error": "The details of the collection were not saved.",
+    "details_not_owner": "Only the owner of the collection can change its details.",
+    "details_name_required": "The display name cannot be empty.",
+    "details_name_too_long": "The display name is at most {limit} characters long.",
+    "details_description_too_long": "The description is at most {limit} characters long."
   },
   "upload": {
     "title": "SSE - upload documents",
@@ -766,7 +784,9 @@
     "sharing_badge_private": "Private",
     "sharing_badge_org": "Whole organisation",
     "sharing_badge_users": "Selected ({n})",
-    "collection_name_preview": "Collection name: {name}"
+    "collection_name_preview": "Collection name: {name}",
+    "collection_details_saving": "Saving…",
+    "collection_details_error": "The details of the collection were not saved."
   },
   "indexing": {
     "title": "Indexing progress",
