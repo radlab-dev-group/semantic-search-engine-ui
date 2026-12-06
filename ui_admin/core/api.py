@@ -14,8 +14,9 @@ What is left is what only this UI knows:
 
 - where the engine is and where each of its endpoints is - the ``ep`` section
   of ``configs/ui-configuration.json``, which a deployment may point
-  somewhere else, so the paths are read from there instead of being taken from
-  the constants of ``sse_lib`` (:class:`ConfiguredTransport`),
+  somewhere else, so the paths are read from there and handed to
+  ``SSEClient(endpoint_paths=...)`` instead of being taken from the constants
+  of ``sse_lib``,
 - which client a token and a language need: ``sse_lib`` sends the language of
   its client with every call, so a request in Polish and a request in English
   cannot share one client, and each client owns a ``requests`` session,
@@ -35,7 +36,6 @@ from typing import Any, Sequence
 
 from sse_lib import DEFAULT_INDEX_TYPE, MULTI_COLLECTION_MODES, SSEClient, endpoints
 from sse_lib.exceptions import SSEError
-from sse_lib.transport import Transport
 
 # The two kinds of call of the UI: reading an answer, and waiting for the
 # engine to index an upload or to answer a question.  The routes gave the
@@ -136,23 +136,6 @@ def endpoint_paths(configured: dict) -> dict:
     return paths
 
 
-class ConfiguredTransport(Transport):
-    """Sends a request to the path the UI configuration gives an endpoint."""
-
-    def __init__(self, api_host: str, paths: dict, **kwargs: Any) -> None:
-        # The configuration names the whole path of an endpoint (``api/
-        # collections``), the prefix included, so the transport is built
-        # without a prefix of its own and ``url_for`` reads the paths below
-        super().__init__(api_host, api_prefix="", **kwargs)
-        self._paths = dict(paths)
-
-    def url_for(self, endpoint: str) -> str:
-        path = self._paths.get(str(endpoint or "").strip("/"))
-        if not path:
-            return super().url_for(endpoint)
-        return f"{self.base_url}/{path.strip('/')}"
-
-
 class EngineApi:
     """The engine of the UI, one method per call of ``sse_lib``.
 
@@ -199,13 +182,13 @@ class EngineApi:
             if client is None:
                 client = SSEClient(
                     self._host,
+                    # the configuration names the whole path of an endpoint
+                    # (``api/collections``), prefix included
+                    api_prefix="",
                     token=token or None,
                     language=lang,
-                    transport=ConfiguredTransport(
-                        self._host,
-                        self._paths,
-                        timeout=WRITE_TIMEOUT if slow else READ_TIMEOUT,
-                    ),
+                    timeout=WRITE_TIMEOUT if slow else READ_TIMEOUT,
+                    endpoint_paths=self._paths,
                 )
                 self._clients[key] = client
             return client
