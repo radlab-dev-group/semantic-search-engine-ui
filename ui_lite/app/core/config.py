@@ -49,9 +49,6 @@ class Settings:
     session_max_age: int = 8 * 3600
     warnings: list[str] = field(default_factory=list)
 
-    def ep(self, name: str) -> str:
-        return self.endpoints.get(name, name)
-
     def format(self, format_id: str | None) -> dict[str, Any]:
         for item in self.formats:
             if item["id"] == format_id:

@@ -5,3 +5,8 @@ httpx>=0.28.1
 itsdangerous>=2.2.0
 python-multipart>=0.0.19
 markdown-it-py>=3.0.0
+# The client of the engine's REST API - the library which lives next to the
+# engine (../semantic-search-engine/sse_lib) - and it brings `requests` with
+# it.  0.1.5 is not on PyPI yet, so install it from the sibling checkout:
+#   pip install ../semantic-search-engine/sse_lib
+sse-lib>=0.1.5

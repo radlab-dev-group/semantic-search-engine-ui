@@ -1,6 +1,7 @@
 """Proxy layer for the browser interface (`/ui-api/*`).
 
-Routes call RadLab backend endpoints with the session token.
+Routes call RadLab backend endpoints with the session token, through
+:mod:`app.core.api_client`, which is ``sse_lib`` awaited.
 The route → endpoint map is in the README (the "Endpoint map" section).
 """
 
@@ -12,6 +13,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from sse_lib.models import ChatHistory, Collection
 
 from app.core.answers import (
     build_rag_answer,
@@ -42,34 +44,33 @@ def _error(exc: ApiError) -> JSONResponse:
     )
 
 
-async def backend(
-    request: Request, method: str, endpoint: str, **kwargs: Any
-) -> Any:
-    """Call with the session token; in SSO mode one token-refresh attempt after a 401."""
+async def backend(request: Request, method: str, *args: Any, **kwargs: Any) -> Any:
+    """One call of the engine with the session token of the caller.
+
+    ``method`` is a method of :class:`~app.core.api_client.ApiClient`: it takes
+    the token first and the language last, and answers with a model of
+    ``sse_lib``.  In SSO mode one token-refresh attempt follows a 401.
+    """
     token = request.session.get("token")
     if not token:
         raise ApiError("auth", 401)
     api = request.app.state.api
     lang = lang_of(request)
     try:
-        return await api.call(method, endpoint, token=token, lang=lang, **kwargs)
+        return await getattr(api, method)(token, lang, *args, **kwargs)
     except ApiError as exc:
         refresh = request.session.get("refresh_token")
         if exc.kind != "auth" or not refresh:
             raise
         try:
-            body = await api.call(
-                "POST", "refresh_token", lang=lang, json={"refresh_token": refresh}
-            )
+            token, refresh = await api.refresh(refresh, lang)
         except ApiError:
             request.session.pop("token", None)
             raise exc from None
-        request.session["token"] = body["token"]
-        if body.get("refresh_token"):
-            request.session["refresh_token"] = body["refresh_token"]
-        return await api.call(
-            method, endpoint, token=body["token"], lang=lang, **kwargs
-        )
+        request.session["token"] = token
+        if refresh:
+            request.session["refresh_token"] = refresh
+        return await getattr(api, method)(token, lang, *args, **kwargs)
 
 
 def _sid(request: Request) -> str:
@@ -83,26 +84,24 @@ def _sid(request: Request) -> str:
 async def collections(request: Request):
     """GET collections → knowledge base cards (call name, display name, description, document count)."""
     try:
-        body = await backend(request, "GET", "collections")
+        found = await backend(request, "collections")
     except ApiError as exc:
         return _error(exc)
-    items = (
-        (body or {}).get("collections", []) if isinstance(body, dict) else body or []
-    )
+    return {"collections": [collection_card(c) for c in found if c.name]}
+
+
+def collection_card(collection: Collection) -> dict[str, Any]:
+    """One knowledge base as the browser shows it."""
     return {
-        "collections": [
-            {
-                "name": c["name"],
-                "display_name": c.get("display_name") or c["name"],
-                "description": c.get("description") or "",
-                "document_count": c.get("document_count"),
-                "active_document_count": c.get(
-                    "active_document_count", c.get("document_count")
-                ),
-            }
-            for c in items
-            if isinstance(c, dict) and c.get("name")
-        ]
+        "name": collection.name,
+        "display_name": collection.display_name or collection.name,
+        "description": collection.description or "",
+        "document_count": collection.document_count,
+        "active_document_count": (
+            collection.active_document_count
+            if collection.active_document_count is not None
+            else collection.document_count
+        ),
     }
 
 
@@ -110,40 +109,32 @@ async def collections(request: Request):
 async def documents(request: Request, collection: str):
     """GET documents?collection_name → documents enabled for search (the Documents panel)."""
     try:
-        body = await backend(
-            request, "GET", "documents", params={"collection_name": collection}
-        )
+        found = await backend(request, "documents", collection)
     except ApiError as exc:
         return _error(exc)
-    raw_docs = [
-        d
-        for d in (body or {}).get("documents", [])
-        if isinstance(d, dict)
-        and d.get("name")
-        and d.get("use_in_search") is not False
-    ]
+    raw_docs = [d for d in found if d.name and d.use_in_search is not False]
     raw_docs.sort(
         key=lambda d: (
-            str(d["name"]).lower(),
-            str(d.get("relative_path") or "").lower(),
-            str(d.get("category") or "").lower(),
-            d.get("id") or 0,
+            str(d.name).lower(),
+            str(d.raw.get("relative_path") or "").lower(),
+            str(d.raw.get("category") or "").lower(),
+            d.id or 0,
         )
     )
     items: list[dict[str, Any]] = []
     for d in raw_docs:
-        n = str(d["name"])
+        n = str(d.name)
         item: dict[str, Any] = {
             "name": n,
             "stem": stem(n),
             "filetype": filetype(n),
         }
-        if d.get("id") is not None:
-            item["id"] = d["id"]
-        rel_path = str(d.get("relative_path") or "").strip()
+        if d.id is not None:
+            item["id"] = d.id
+        rel_path = str(d.raw.get("relative_path") or "").strip()
         if rel_path and rel_path != "/" and rel_path != n and rel_path != f"/{n}":
             item["relative_path"] = rel_path
-        cat = str(d.get("category") or "").strip()
+        cat = str(d.raw.get("category") or "").strip()
         if cat:
             item["category"] = cat
         items.append(item)
@@ -160,33 +151,27 @@ async def document(
 ):
     """GET document_content → document text pages starting from the given page."""
     s = request.app.state.settings
-    params: dict[str, Any] = {
-        "collection_name": collection,
-        "document_name": name,
+    window: dict[str, Any] = {
         "from_page": max(1, from_page),
         "max_pages": s.preview_pages,
     }
     if document_id is not None:
-        params["document_id"] = document_id
+        window["document_id"] = document_id
     try:
-        body = await backend(
-            request,
-            "GET",
-            "document_content",
-            params=params,
+        preview = await backend(
+            request, "document_content", collection, name, **window
         )
     except ApiError as exc:
         return _error(exc)
-    body = body or {}
     return {
-        "name": body.get("document_name", name),
+        "name": preview.document_name or name,
         "pages": [
-            {"page": p.get("page"), "content": p.get("content") or ""}
-            for p in body.get("pages", [])
+            {"page": page.page, "content": page.content or ""}
+            for page in preview.pages
         ],
-        "total_pages": body.get("total_pages"),
-        "next_page": body.get("next_page"),
-        "truncated": bool(body.get("truncated")),
+        "total_pages": preview.total_pages,
+        "next_page": preview.next_page,
+        "truncated": bool(preview.truncated),
     }
 
 
@@ -228,16 +213,6 @@ def _mode(value) -> CollectionMode:
     return "per_collection" if value == "per_collection" else "global_limit"
 
 
-def _engine_scope(names: list[str], mode: CollectionMode) -> dict[str, Any]:
-    if not names:
-        # Legacy history without a known scope: the engine uses the chat's settings.
-        return {}
-    scope: dict[str, Any] = {"collection_name": names[0]}
-    if len(names) > 1:
-        scope.update(collection_names=names, multi_collection_mode=mode)
-    return scope
-
-
 def _document_names(names: list[str] | None) -> list[str] | None:
     return (
         None
@@ -252,8 +227,10 @@ async def _generative_model(request: Request) -> str:
         return s.options["generative_model"]
     cache = request.app.state.model_cache
     if "model" not in cache:
-        body = await backend(request, "GET", "generative_models")
-        names = list(body.keys()) if isinstance(body, dict) else list(body or [])
+        models = await backend(request, "generative_models")
+        names = (
+            list(models.keys()) if isinstance(models, dict) else list(models or [])
+        )
         if not names:
             raise ApiError(
                 "backend", 0, "NO_MODELS", "The backend returned no generative model"
@@ -361,53 +338,47 @@ async def ask(request: Request, data: AskIn):
             )
         chat_id = data.chat_id
         if chat_id is None:
-            body = await backend(
+            chat = await backend(
                 request,
-                "POST",
                 "new_chat",
-                json={
-                    **_engine_scope(names, mode),
-                    "options": options,
-                    "search_options": search,
-                },
+                collection_names=names,
+                multi_collection_mode=mode,
+                options=options,
+                search_options=search,
             )
-            chat_id = int(body["chat"]["id"])
+            chat_id = int(chat.id)
         instruction = NUMBERED_CITATIONS if is_multi else s.citation_instruction
         system_prompt = "\n\n".join(
             p for p in (fmt.get("system_prompt"), instruction) if p
         )
-        body = await backend(
+        reply = await backend(
             request,
-            "POST",
-            "add_user_message",
-            json={
-                **_engine_scope(turn_names, mode),
-                "chat_id": chat_id,
-                "user_message": data.question.strip(),
-                "options": options,
-                "search_options": search,
-                "system_prompt": system_prompt,
-            },
+            "send_message",
+            chat_id,
+            data.question.strip(),
+            collection_names=turn_names,
+            multi_collection_mode=mode,
+            options=options,
+            search_options=search,
+            system_prompt=system_prompt,
             timeout=s.timeout_answer,
         )
     except ApiError as exc:
         return _error(exc)
 
-    body = body or {}
     answer = build_rag_answer(
-        body.get("generated_assistant_message") or "",
-        body,
+        reply.assistant_message,
+        reply.raw,
         default_collection=turn_names[0] if len(turn_names) == 1 else None,
     )
-    history = body.get("history") or []
     message_id = next(
-        (m.get("id") for m in reversed(history) if m.get("role") == "assistant"),
+        (m.id for m in reversed(reply.history) if m.role == "assistant"),
         None,
     )
     answer.update(
         {
             "message_id": message_id,
-            "generation_time": body.get("generation_time"),
+            "generation_time": reply.generation_time,
             "format": fmt["id"],
             "question": data.question.strip(),
             "scope_count": scope_count,
@@ -443,19 +414,19 @@ async def ask(request: Request, data: AskIn):
     return {"chat_id": chat_id, "answer": answer}
 
 
-def _chat_scope(entry: dict, meta: dict) -> dict[str, Any]:
+def _chat_scope(chat: ChatHistory, meta: dict) -> dict[str, Any]:
     # Current engines return the saved selection. Keep the memory fallback
     # for older engines which return only messages or a primary collection.
     names = (
-        _collection_names(entry.get("collection_names"))
+        _collection_names(chat.collection_names)
         or _collection_names(meta.get("collection_names"), meta.get("collection"))
-        or _collection_names(None, entry.get("collection_name"))
+        or _collection_names(None, chat.collection_name)
     )
     return {
         "collection": names[0] if names else None,
         "collection_names": names,
         "multi_collection_mode": _mode(
-            entry.get("multi_collection_mode") or meta.get("multi_collection_mode")
+            chat.multi_collection_mode or meta.get("multi_collection_mode")
         ),
     }
 
@@ -488,25 +459,23 @@ async def chats(request: Request):
     """GET chats → list for the history (title = first question, date = last message)."""
     s = request.app.state.settings
     try:
-        body = await backend(request, "GET", "chats")
+        history = await backend(request, "chats")
     except ApiError as exc:
         return _error(exc)
     store, sid = request.app.state.store, _sid(request)
     out = []
-    for entry in (body or {}).get("history", []):
-        messages = sorted(
-            entry.get("chat_history") or [], key=lambda m: m.get("number") or 0
-        )
-        first = next((m for m in messages if m.get("role") == "user"), None)
+    for chat in history:
+        messages = sorted(chat.messages, key=lambda m: m.number or 0)
+        first = next((m for m in messages if m.role == "user"), None)
         if not first:
             continue
-        meta = store.get(sid, f"chat:{entry.get('chat_id')}") or {}
+        meta = store.get(sid, f"chat:{chat.chat_id}") or {}
         out.append(
             {
-                "chat_id": entry.get("chat_id"),
-                "title": _title(first.get("text") or ""),
-                "updated": (messages[-1].get("date_time") if messages else None),
-                **_chat_scope(entry, meta),
+                "chat_id": chat.chat_id,
+                "title": _title(first.text or ""),
+                "updated": (messages[-1].date_time if messages else None),
+                **_chat_scope(chat, meta),
             }
         )
     out.sort(key=lambda c: c["updated"] or "", reverse=True)
@@ -517,13 +486,10 @@ async def chats(request: Request):
 async def chat_detail(request: Request, chat_id: int):
     """Resume the saved collection set and recover sources from message state."""
     try:
-        body = await backend(request, "GET", "chats")
+        history = await backend(request, "chats")
     except ApiError as exc:
         return _error(exc)
-    entry = next(
-        (e for e in (body or {}).get("history", []) if e.get("chat_id") == chat_id),
-        None,
-    )
+    entry = next((c for c in history if c.chat_id == chat_id), None)
     if entry is None:
         return JSONResponse({"error": "not_found"}, status_code=404)
     store, sid = request.app.state.store, _sid(request)
@@ -535,26 +501,24 @@ async def chat_detail(request: Request, chat_id: int):
     last_question = ""
     last_user_state = None
     last_query = {}
-    for m in sorted(
-        entry.get("chat_history") or [], key=lambda x: x.get("number") or 0
-    ):
-        if m.get("role") == "user":
-            last_question = m.get("text") or ""
-            last_user_state = m.get("state")
+    for m in sorted(entry.messages, key=lambda x: x.number or 0):
+        if m.role == "user":
+            last_question = m.text or ""
+            last_user_state = m.state
             messages.append({"role": "user", "text": last_question})
-        elif m.get("role") == "assistant":
-            state = m.get("state") or last_user_state
+        elif m.role == "assistant":
+            state = m.state or last_user_state
             last_user_state = None
             rag_body = {"last_state": [state]} if state else {}
             last_query = rag_query_options(rag_body) or last_query
-            stored = store.get(sid, f"answer:{m.get('id')}")
+            stored = store.get(sid, f"answer:{m.id}")
             if stored:
                 messages.append({"role": "assistant", "answer": stored})
                 continue
-            text = m.get("text") or ""
+            text = m.text or ""
             ans = build_rag_answer(text, rag_body, default_collection)
             if not ans["no_sources"]:
-                ans["message_id"] = m.get("id")
+                ans["message_id"] = m.id
                 ans["question"] = last_question
                 messages.append({"role": "assistant", "answer": ans})
             else:
@@ -582,7 +546,7 @@ async def chat_detail(request: Request, chat_id: int):
         **scope,
         **doc_scope,
         "messages": messages,
-        "read_only": bool(entry.get("is_read_only")),
+        "read_only": bool(entry.is_read_only),
     }
 
 
@@ -595,15 +559,9 @@ class RateIn(BaseModel):
 @router.post("/rate")
 async def rate(request: Request, data: RateIn):
     """POST rate_generative_answer (👍 = 1, 👎 = 0, scale 0–1)."""
-    payload: dict[str, Any] = {
-        "answer_response_id": data.answer_id,
-        "rate_value": data.value,
-        "rate_value_max": 1,
-    }
-    if data.comment and data.comment.strip():
-        payload["rate_comment"] = data.comment.strip()
+    comment = (data.comment or "").strip() or None
     try:
-        await backend(request, "POST", "rate_generative_answer", json=payload)
+        await backend(request, "rate", data.answer_id, data.value, comment)
     except ApiError as exc:
         return _error(exc)
     return {"ok": True}
@@ -613,12 +571,9 @@ async def rate(request: Request, data: RateIn):
 async def health(request: Request):
     """Backend GET healthz – the "service unavailable" banner."""
     try:
-        body = await request.app.state.api.call(
-            "GET", "healthz", lang=lang_of(request), timeout=5
-        )
+        healthy = await request.app.state.api.health(lang_of(request))
     except ApiError as exc:
         return JSONResponse({"ok": False, "error": exc.kind}, status_code=503)
-    healthy = body.get("healthy", True) if isinstance(body, dict) else True
     return {"ok": bool(healthy)}
 
 

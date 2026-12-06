@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import EXAMPLE_PATH, load_settings
 from app.main import create_app
 from tests.mock_backend import server as mock
+from tests.sse_transport import ASGIBridge
 
 
 @pytest.fixture
@@ -25,7 +25,7 @@ def backend_log():
 
 @pytest.fixture
 def client(settings, backend_log):
-    app = create_app(settings, transport=httpx.ASGITransport(app=mock.app))
+    app = create_app(settings, transport=ASGIBridge(mock.app, settings))
     with TestClient(app) as c:
         yield c
 

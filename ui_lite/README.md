@@ -26,7 +26,9 @@ Version 0.1.0 · role: employee (no collection management) · web on a computer 
 
 ```bash
 cp configs/ui-configuration.example.json configs/ui-configuration.json   # and fill it in
-python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+python3 -m venv .venv
+.venv/bin/pip install ../semantic-search-engine/sse_lib   # the engine's REST client
+.venv/bin/pip install -r requirements-dev.txt
 .venv/bin/uvicorn app.main:app --port 8000
 .venv/bin/pytest -q
 ```
@@ -82,6 +84,16 @@ for a token through `POST login` and refreshes it through `POST refresh_token` a
 The browser only talks to the frontend server (`/ui-api/*`). The server calls the backend with the session token,
 so the backend does not need CORS and the token does not reach the JavaScript code (an `HttpOnly`, signed cookie).
 
+### The engine through `sse_lib`
+
+The calls live in `core/api_client.py`, which composes **`sse_lib`** — the client of the engine's REST API that
+lives next to the engine (`../semantic-search-engine/sse_lib`) and that `ui_admin` uses as well. The
+`{status, body}` envelope, the two channels of a refusal, `lang`, the token and the payload of every endpoint are
+the library's, and it answers with models (`Collection`, `DocumentRef`, `ChatReply`) instead of dictionaries.
+What is left in the UI is what only it knows: which token and language a call needs, how long it may take, and
+which message of a refusal the interface shows. `sse_lib` sends with `requests`, so every call runs in a worker
+thread and one client is kept per token, language and timeout.
+
 ### Endpoint map
 
 | UI element | Frontend route | Backend endpoint |
@@ -130,7 +142,7 @@ have a dashed border and an approximate-page note.
 app/
   main.py               – the FastAPI application
   core/config.py        – configuration (JSON + environment variables)
-  core/api_client.py    – backend calls, envelope, error mapping
+  core/api_client.py    – the engine through `sse_lib`, awaited
   core/answers.py       – footnotes, source grouping, Markdown
   core/session_store.py – memory for sources and conversation metadata
   routes/               – login, pages, /ui-api

@@ -68,12 +68,7 @@ async def login_local(
     if not username.strip() or not password:
         return _login_page(request, i18n.t(lang, "login.error.empty"), 400)
     try:
-        body = await request.app.state.api.call(
-            "POST",
-            "login",
-            lang=lang,
-            json={"username": username.strip(), "password": password},
-        )
+        body = await request.app.state.api.login(username.strip(), password, lang)
     except ApiError as exc:
         key = (
             "unavailable"
@@ -95,12 +90,9 @@ async def login_local(
 @router.get("/login/sso")
 async def login_sso(request: Request):
     try:
-        body = await request.app.state.api.call(
-            "POST", "login_url", lang=lang_of(request), json={}
-        )
+        url = await request.app.state.api.login_url(lang_of(request))
     except ApiError:
         return RedirectResponse("/login?error=unavailable", status_code=303)
-    url = (body or {}).get("login_url") if isinstance(body, dict) else None
     if not url:
         return RedirectResponse("/login?error=sso", status_code=303)
     return RedirectResponse(str(url), status_code=303)
@@ -113,24 +105,15 @@ async def login_callback(
     """Return address from Keycloak – RadLab sets it as the SSO client redirect URI."""
     if not code or not state:
         return RedirectResponse("/login?error=sso", status_code=303)
-    payload = {"code": code, "state": state}
-    if session_state:
-        payload["session_state"] = session_state
     try:
-        body = await request.app.state.api.call(
-            "POST", "login", lang=lang_of(request), json=payload
+        token, refresh = await request.app.state.api.login_with_code(
+            code, state, session_state, lang_of(request)
         )
     except ApiError:
         return RedirectResponse("/login?error=sso", status_code=303)
-    body = body if isinstance(body, dict) else {}
-    if not body.get("token"):
+    if not token:
         return RedirectResponse("/login?error=sso", status_code=303)
-    _start_session(
-        request,
-        str(body["token"]),
-        str(body.get("username") or ""),
-        body.get("refresh_token"),
-    )
+    _start_session(request, token, "", refresh)
     return RedirectResponse("/", status_code=303)
 
 
@@ -139,9 +122,7 @@ async def logout(request: Request):
     token = request.session.get("token")
     if token and request.session.get("refresh_token"):
         try:
-            await request.app.state.api.call(
-                "POST", "logout", token=token, lang=lang_of(request), json={}
-            )
+            await request.app.state.api.logout(token, lang_of(request))
         except ApiError:
             pass
     sid = request.session.get("sid")
