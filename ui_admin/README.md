@@ -8,9 +8,15 @@ Prezentacja oparta jest o renderowane po stronie serwera szablony HTML (bez zewn
 ```bash
 cd ui_admin
 python3 -m venv .venv
+.venv/bin/pip install ../semantic-search-engine/sse_lib   # klient REST API silnika
 .venv/bin/pip install -r requirements.txt
 bash run.sh                       # http://localhost:8123
 ```
+
+Interfejs rozmawia z silnikiem przez **`sse_lib`** - klienta REST API silnika,
+który żyje obok niego w `../semantic-search-engine/sse_lib`. `requirements.txt`
+wymienia go jako `sse-lib>=0.1.4`; dopóki 0.1.4 nie trafi na PyPI, instaluje
+się go ze sklonowanego obok silnika.
 
 Bezpośrednio:
 
@@ -497,6 +503,8 @@ ui_admin/
 │   └── ui-configuration.json
 ├── core/
 │   ├── api.py             # klient REST API SSE
+│   │                      # kompozycja sse_lib: hosty, endpointy z `ep`,
+│   │                      # jeden klient na parę token + język
 │   ├── collection_settings.py # ustawienia kolekcji <-> panel parametrów
 │   ├── naming.py        # nazwa kolekcji -> identyfikator Milvus (podgląd w formularzu)
 │   ├── constants.py

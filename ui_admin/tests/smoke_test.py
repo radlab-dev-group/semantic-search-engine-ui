@@ -75,6 +75,7 @@ os.environ["UI_CONFIG_PATH"] = str(config_file)
 
 from fastapi.testclient import TestClient  # noqa: E402
 import server  # noqa: E402
+from sse_lib import SSEAPIError  # noqa: E402
 from core.answers import (  # noqa: E402
     Fragment,
     build_answer,
@@ -398,10 +399,12 @@ def check_multi_collection(client) -> None:
     check(
         "option (a) sends both collections, filters and a per-collection mode",
         per_coll.status_code == 200
-        and json.loads(sent_body.get("collection_names", "[]"))
-        == ["user_col", "user_strict"]
-        and sent_body.get("collection_name") == "user_col"
-        and sent_options.get("multi_collection_mode") == "per_collection"
+        # a selection is sent as a list of names (sse_lib), one collection
+        # alone keeps the collection_name field
+        and sent_body.get("collection_names") == ["user_col", "user_strict"]
+        and "collection_name" not in sent_body
+        # sse_lib keeps the mode next to the names, not inside the options
+        and sent_body.get("multi_collection_mode") == "per_collection"
         and sent_options.get("max_results") == 2
         and sent_options.get("categories") == ["a", "strict"]
         and sent_options.get("documents") == ["a.pdf", "strict.pdf"],
@@ -554,12 +557,13 @@ def check_multi_collection(client) -> None:
     global_limit = multi_post("global_limit", 3, generative=False)
     global_html = global_limit.text
     sent = last_request("POST", "api/search_with_options")
-    sent_options = json.loads(sent.get("body", {}).get("options", "{}"))
+    sent_body = sent.get("body", {})
+    sent_options = json.loads(sent_body.get("options", "{}"))
     hit_docs = re.findall(r'data-hit data-doc="([^"]*)"', global_html)
     check(
         "option (b) globally sorts and cuts results to max_results",
         global_limit.status_code == 200
-        and sent_options.get("multi_collection_mode") == "global_limit"
+        and sent_body.get("multi_collection_mode") == "global_limit"
         and sent_options.get("max_results") == 3
         and len(hit_docs) == 3
         and set(hit_docs) == {"doc-b.pdf", "doc-c.pdf", "doc-d.pdf"},
@@ -756,10 +760,9 @@ def check_chunking(client) -> None:
     sent = last_request("POST", "api/new_collection").get("body", {})
     check(
         "untouched chunking defaults are not sent to the engine",
-        response.status_code == 200
-        and "chunking" not in sent
-        and sent.get("strict_chunking") == "false"
-        and sent.get("lang") == "en",
+        response.status_code == 200 and "chunking" not in sent
+        # sse_lib sends JSON, so the switches are booleans and not form strings
+        and sent.get("strict_chunking") is False and sent.get("lang") == "en",
         str(sent),
     )
     summary = re.search(r'<dl class="kv">.*?</dl>', response.text, re.S)
@@ -790,10 +793,10 @@ def check_chunking(client) -> None:
     )
     sent = last_request("POST", "api/new_collection").get("body", {})
     check(
-        "edited chunking is sent as a JSON object with strict_chunking",
-        json.loads(sent.get("chunking", "{}"))
+        "edited chunking is sent as an object with strict_chunking",
+        sent.get("chunking")
         == {"max_tokens_in_chunk": 400, "number_of_overlap_tokens": 40}
-        and sent.get("strict_chunking") == "true",
+        and sent.get("strict_chunking") is True,
         str(sent),
     )
     summary = re.search(r'<dl class="kv">.*?</dl>', response.text, re.S)
@@ -1045,16 +1048,19 @@ def check_collection_naming(client) -> None:
     check(
         "the name is capped at the Milvus limit",
         len(clean_collection_name("x" * 400)) == MILVUS_COLLECTION_NAME_MAX_LENGTH
-        and len(clean_collection_name("7" * 400)) == MILVUS_COLLECTION_NAME_MAX_LENGTH
+        and len(clean_collection_name("7" * 400))
+        == MILVUS_COLLECTION_NAME_MAX_LENGTH
         and clean_collection_name("user_docs_long", max_length=10) == "user_docs",
         "",
     )
     check(
         "the collection is named after its creator",
-        collection_full_name("jan.kowalski", "Moje dokumenty") == "jan_kowalski_moje_dokumenty"
+        collection_full_name("jan.kowalski", "Moje dokumenty")
+        == "jan_kowalski_moje_dokumenty"
         and collection_full_name("user", "docs") == "user_docs"
         and collection_full_name("", "docs") == "docs"
-        and len(collection_full_name("u" * 300, "docs")) == MILVUS_COLLECTION_NAME_MAX_LENGTH,
+        and len(collection_full_name("u" * 300, "docs"))
+        == MILVUS_COLLECTION_NAME_MAX_LENGTH,
         "",
     )
     check(
@@ -1073,14 +1079,16 @@ def check_collection_naming(client) -> None:
     check(
         "the new collection form previews the name and loads the client rule",
         'data-collection-code-name data-username="user"' in page
-        and 'data-collection-name-preview' in page
-        and '/static/js/collection_name.js' in page,
+        and "data-collection-name-preview" in page
+        and "/static/js/collection_name.js" in page,
         "",
     )
 
     node = shutil.which("node")
     if not node:
-        check("the client rule is compared with the server one", True, "node missing")
+        check(
+            "the client rule is compared with the server one", True, "node missing"
+        )
     else:
         cases = [
             "Moje dokumenty z 2024 (v2)!",
@@ -1254,8 +1262,12 @@ def check_upload_metadata(client) -> None:
         "Choose one metadata file" in response.text
         and last_request("POST", "api/upload_and_index_files") is sent,
     )
-    rejection = {"status": False, "errors": [{"error_code": "000001_DATA"}]}
-    with patch.object(server.sse_api_engine, "upload_files", return_value=rejection):
+    # the engine refuses the upload: sse_lib raises, the route reads its errors
+    rejection = SSEAPIError(
+        [{"error_code": "000001_DATA", "message": "Bad metadata file"}],
+        endpoint="upload_and_index_files",
+    )
+    with patch.object(server.sse_api_engine, "upload_files", side_effect=rejection):
         response = client.post(endpoint, data=data, files=[*documents, metadata])
     check(
         "engine upload rejection renders a hint about JSON and file coverage",
@@ -2643,30 +2655,26 @@ def check_collection_details(client) -> None:
         check(
             "the refusal of the engine becomes a message of the interface",
             collection_details_error(
-                {
-                    "errors": [
-                        {
-                            "error_code": "e__data_502",
-                            "message": "Invalid parameters!",
-                        }
-                    ]
-                },
+                [
+                    {
+                        "error_code": "e__data_502",
+                        "message": "Invalid parameters!",
+                    }
+                ],
                 translator,
             )
             == ("Invalid parameters!", 400)
             and collection_details_error(
-                {
-                    "errors": [
-                        {
-                            "error_code": "000002___chat",
-                            "message": "Given collection does not exist!",
-                        }
-                    ]
-                },
+                [
+                    {
+                        "error_code": "000002___chat",
+                        "message": "Given collection does not exist!",
+                    }
+                ],
                 translator,
             )
             == (owner_only, 403)
-            and collection_details_error({"status": False}, translator)
+            and collection_details_error([], translator)
             == ("The details of the collection were not saved.", 400),
             "",
         )
@@ -2681,7 +2689,7 @@ def check_collection_details(client) -> None:
                 "update_collection"
             )
             == "api/update_collection"
-            and server.sse_api_engine._engine_ep.update_collection
+            and server.sse_api_engine._paths.get("update_collection")
             == "api/update_collection",
             "",
         )
@@ -3053,7 +3061,11 @@ def main() -> int:
             "preview pulls the whole content of the document from the engine",
             preview.status_code == 200
             and asked.get("query", {})
-            == {"collection_name": "user_col", "document_name": "a.pdf"}
+            == {
+                "collection_name": "user_col",
+                "document_name": "a.pdf",
+                "lang": "en",
+            }
             and asked.get("auth") == "Token test-token-123",
             str(asked.get("query")),
         )
@@ -3085,14 +3097,11 @@ def main() -> int:
             "the pages of the engine win over its stitched content",
             server.document_preview_body(
                 {
-                    "status": True,
-                    "body": {
-                        "content": "raz\n\ndwa",
-                        "pages": [
-                            {"page": 1, "content": "raz"},
-                            {"page": 2, "content": "dwa"},
-                        ],
-                    },
+                    "content": "raz\n\ndwa",
+                    "pages": [
+                        {"page": 1, "content": "raz"},
+                        {"page": 2, "content": "dwa"},
+                    ],
                 }
             )
             == (
@@ -3103,15 +3112,13 @@ def main() -> int:
         )
         check(
             "the page window of an answer is read from its own fields",
-            server.document_preview_window(
-                {"status": True, "body": {"total_pages": 3, "truncated": True}}
-            )
+            server.document_preview_window({"total_pages": 3, "truncated": True})
             == {"total_pages": 3, "partial": True}
             and server.document_preview_window(
-                {"status": True, "body": {"total_pages": 2, "truncated": False}}
+                {"total_pages": 2, "truncated": False}
             )
             == {"total_pages": 2, "partial": False}
-            and server.document_preview_window({"status": True, "body": {}})
+            and server.document_preview_window({})
             == {"total_pages": 0, "partial": False},
             "",
         )
@@ -3238,6 +3245,7 @@ def main() -> int:
                 "collection_name": "user_col",
                 "documents[]": ["a.pdf"],
                 "use_in_search": False,
+                "lang": "pl",
             },
             f"{payload} {sent.get('body')}",
         )
@@ -3860,7 +3868,7 @@ def main() -> int:
         gen_sent = last_request("POST", "api/generative_answer")
         check(
             "generative answer called",
-            gen_sent.get("body", {}).get("query_response_id") == "42",
+            gen_sent.get("body", {}).get("query_response_id") == 42,
             str(gen_sent.get("body")),
         )
         check(
@@ -3876,7 +3884,7 @@ def main() -> int:
         sent = last_request("POST", "api/rate_generative_answer")
         check(
             "rating sent",
-            sent.get("body", {}).get("rate_value") == "4"
+            sent.get("body", {}).get("rate_value") == 4
             and sent.get("body", {}).get("rate_comment") == "fajnie",
             str(sent.get("body")),
         )
@@ -4101,8 +4109,8 @@ def main() -> int:
             "rating a history entry rates its answer and goes back to it",
             rated.status_code == 303
             and rated.headers.get("location") == "/search/history/42"
-            and rate_sent.get("body", {}).get("answer_response_id") == "98"
-            and rate_sent.get("body", {}).get("rate_value") == "2",
+            and rate_sent.get("body", {}).get("answer_response_id") == 98
+            and rate_sent.get("body", {}).get("rate_value") == 2,
             str(rate_sent.get("body")),
         )
         plain_entry = client.get("/search/history/41").text
@@ -4147,7 +4155,8 @@ def main() -> int:
             deleted_history.status_code == 303
             and deleted_history.headers.get("location")
             == "/search?history_delete=success&collection_name=user_col"
-            and delete_sent.get("body", {}).get("query_response_id") == 41
+            # the id of a stored search is sent in the list the engine reads
+            and delete_sent.get("body", {}).get("query_response_ids[]") == [41]
             and delete_sent.get("auth") == "Token test-token-123"
             and "The search was removed from history." in history_after_delete.text
             and 'href="/search/history/41"' not in history_after_delete.text
@@ -4425,7 +4434,7 @@ def main() -> int:
             "chat backend receives the full selection, aggregation mode and filters",
             new_chat_req.get("body", {}).get("collection_names")
             == ["user_col", "user_strict"]
-            and new_chat_req.get("body", {}).get("collection_name") == "user_col"
+            and "collection_name" not in new_chat_req.get("body", {})
             and new_chat_req.get("body", {}).get("multi_collection_mode")
             == "per_collection"
             and add_msg_req.get("body", {}).get("collection_names")

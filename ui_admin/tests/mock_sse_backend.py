@@ -1425,12 +1425,23 @@ class MockHandler(BaseHTTPRequestHandler):
                 )
             )
         if ep == "delete_search_history":
-            query_response_id = str(body.get("query_response_id"))
+            # the engine reads the list of identifiers (sse_lib sends it), the
+            # singular fields are its aliases
+            wanted = {
+                str(value)
+                for key in ("query_response_ids[]", "query_response_id")
+                for value in (
+                    body.get(key)
+                    if isinstance(body.get(key), list)
+                    else [body.get(key)]
+                )
+                if value is not None
+            }
             before = len(SEARCH_HISTORY)
             SEARCH_HISTORY[:] = [
                 entry
                 for entry in SEARCH_HISTORY
-                if str(entry.get("query_response_id")) != query_response_id
+                if str(entry.get("query_response_id")) not in wanted
             ]
             if len(SEARCH_HISTORY) == before:
                 return self._send(
@@ -1517,7 +1528,12 @@ class MockHandler(BaseHTTPRequestHandler):
                     limit = max(1, int(options.get("max_results") or 3))
                 except (TypeError, ValueError):
                     limit = 3
-                mode = options.get("multi_collection_mode", "global_limit")
+                # the mode is a field of the request; the options carry it too
+                mode = (
+                    body.get("multi_collection_mode")
+                    or options.get("multi_collection_mode")
+                    or "global_limit"
+                )
                 MULTI_COLLECTION_CONTEXT.update(
                     {"collections": names, "mode": mode, "limit": limit}
                 )
