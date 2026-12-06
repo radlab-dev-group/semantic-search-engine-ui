@@ -102,3 +102,6 @@ cd ui_admin
 ```
 
 For more details on application architecture, endpoints, and components, see [`ui_admin/README.md`](ui_admin/README.md).
+
+What is worth doing next in the repository — the clients of the engine going
+through `sse_lib` of the engine first — is listed in [`ROADMAP.md`](ROADMAP.md).
