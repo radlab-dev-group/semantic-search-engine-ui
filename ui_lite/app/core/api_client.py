@@ -148,6 +148,24 @@ class ApiClient:
             client.close()
 
     # --- the client of a token, a language and a timeout --------------------
+    def _build(self, token: str | None, language: str, seconds: float) -> SSEClient:
+        """A client which holds ``token``, speaks ``language``, waits ``seconds``.
+
+        The paths of the endpoints come from the configuration, so a deployment
+        can point one of them somewhere else; the endpoints the configuration
+        does not name keep their default under the prefix of the API.
+        """
+        return SSEClient(
+            self.settings.api_host,
+            api_prefix=self.settings.api_prefix,
+            token=token or None,
+            language=language,
+            verify=self.settings.verify_tls,
+            timeout=seconds,
+            endpoint_paths=self.settings.endpoints,
+            transport=self._transport,
+        )
+
     def _client(
         self,
         token: str | None,
@@ -155,28 +173,14 @@ class ApiClient:
         *,
         timeout: float | None = None,
     ) -> SSEClient:
-        """The client which holds ``token`` and speaks ``lang``.
-
-        The paths of the endpoints come from the configuration, so a deployment
-        can point one of them somewhere else; the endpoints the configuration
-        does not name keep their default under the prefix of the API.
-        """
+        """The client which holds ``token`` and speaks ``lang``, from the cache."""
         seconds = float(timeout or self.settings.timeout_default)
         language = str(lang or self.settings.default_language)
         key = (str(token or ""), language, seconds)
         with self._lock:
             client = self._clients.get(key)
             if client is None:
-                client = SSEClient(
-                    self.settings.api_host,
-                    api_prefix=self.settings.api_prefix,
-                    token=token or None,
-                    language=language,
-                    verify=self.settings.verify_tls,
-                    timeout=seconds,
-                    endpoint_paths=self.settings.endpoints,
-                    transport=self._transport,
-                )
+                client = self._build(token, language, seconds)
                 self._clients[key] = client
             return client
 
@@ -201,11 +205,12 @@ class ApiClient:
         """A call which needs no token, on a client which is closed after it.
 
         A login answers outside the envelope and its caller needs more than
-        ``SSEClient.login`` returns, so the answer is read as it comes; the
-        client is thrown away, because the token it would authenticate the
-        later calls with belongs to the session of the user.
+        ``SSEClient.login`` returns, so the answer is read as it comes.  The
+        client is built here and not taken from the cache, because the one this
+        method closes would otherwise go on answering the next caller.
         """
-        client = self._client(None, lang)
+        language = str(lang or self.settings.default_language)
+        client = self._build(None, language, self.settings.timeout_default)
         try:
             return await run_sync(call, client)
         except SSEError as exc:

@@ -47,9 +47,10 @@ def _error(exc: ApiError) -> JSONResponse:
 async def backend(request: Request, method: str, *args: Any, **kwargs: Any) -> Any:
     """One call of the engine with the session token of the caller.
 
-    ``method`` is a method of :class:`~app.core.api_client.ApiClient`: it takes
-    the token first and the language last, and answers with a model of
-    ``sse_lib``.  In SSO mode one token-refresh attempt follows a 401.
+    ``method`` is a method of :class:`~app.core.api_client.ApiClient`: the
+    token of the caller and the language of the messages come first, and the
+    answer is a model of ``sse_lib``.  In SSO mode one token-refresh attempt
+    follows a 401.
     """
     token = request.session.get("token")
     if not token:

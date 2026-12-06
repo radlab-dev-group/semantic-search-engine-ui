@@ -291,6 +291,25 @@ def test_backend_down_gives_503(settings):
         assert c.get("/ui-api/health").status_code == 503
 
 
+def test_a_login_leaves_no_client_in_the_cache(settings):
+    # A login builds a client of its own and closes it after the call, so the
+    # cache of the interface must not keep it: the next anonymous call would
+    # then be given a session which was already closed.  The probe is a call
+    # of its own, on a client the interface keeps.
+    app = create_app(settings, transport=ASGIBridge(mock.app, settings))
+    with TestClient(app) as c:
+        api = app.state.api
+        assert api._clients == {}
+        r = c.post(
+            "/login",
+            data={"username": "anna", "password": "demo"},
+            follow_redirects=False,
+        )
+        assert r.status_code == 303 and api._clients == {}
+        assert c.get("/ui-api/health").status_code == 200
+        assert len(api._clients) == 1
+
+
 def test_language_switch_changes_lang_param(logged, backend_log):
     logged.get("/lang/en", follow_redirects=False)
     logged.get("/ui-api/collections")
