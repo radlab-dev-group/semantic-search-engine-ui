@@ -15,7 +15,7 @@ bash run.sh                       # http://localhost:8123
 
 Interfejs rozmawia z silnikiem przez **`sse_lib`** - klienta REST API silnika,
 który żyje obok niego w `../semantic-search-engine/sse_lib`. `requirements.txt`
-wymienia go jako `sse-lib>=0.1.4`; dopóki 0.1.4 nie trafi na PyPI, instaluje
+wymienia go jako `sse-lib>=0.1.5`; dopóki 0.1.5 nie trafi na PyPI, instaluje
 się go ze sklonowanego obok silnika.
 
 Bezpośrednio:

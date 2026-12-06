@@ -14,6 +14,7 @@ hybrid search, generative question answering (RAG) with user rating, and search 
 ```bash
 cd ui_admin
 python3 -m venv .venv
+.venv/bin/pip install ../semantic-search-engine/sse_lib   # the engine's REST client
 .venv/bin/pip install -r requirements.txt
 bash run.sh                     # launches on http://localhost:8123
 ```
