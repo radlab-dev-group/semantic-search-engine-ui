@@ -38,7 +38,7 @@
       <section class="card manage-card" id="delete-docs">
         <div class="card__header">
           <div>
-            <p class="card__eyebrow">{{ active_coll_info.display_name if active_coll_info else selected_collection }}</p>
+            <p class="card__eyebrow" data-doc-heading>{{ active_coll_info.display_name if active_coll_info else selected_collection }}</p>
             <h2>{{ t('manage.doc_list_heading') }}</h2>
             {% if active_coll_info and active_coll_info.description %}
               <p class="subtitle">{{ active_coll_info.description }}</p>
@@ -210,6 +210,50 @@
 
       <aside class="manage-side">
         {% if coll_is_owner %}
+          {#- The two texts a person reads on the collection. The technical
+              name is shown next to them: it is the name of the collection in
+              Milvus as well, so it never changes (POST update_collection
+              carries the display name and the description only) -#}
+          {% set details_draft = details_draft if (details_draft is defined and details_draft) else {} %}
+          {% set details_name = details_draft.display_name if details_draft.get('display_name') is not none else (active_coll_info.display_name if active_coll_info else selected_collection) %}
+          {% set details_description = details_draft.description if details_draft.get('description') is not none else (active_coll_info.description if active_coll_info else '') %}
+          <section class="card manage-card" id="collection-details">
+            <p class="card__eyebrow">{{ t('manage.details_eyebrow') }}</p>
+            <h2 class="manage-side__title">{{ t('manage.details_heading') }}</h2>
+            <p class="muted">{{ t('manage.details_desc') }}</p>
+
+            <form method="post" action="/collections/manage/details" class="manage-form"
+                  data-collection-details-form>
+              <input type="hidden" name="collection_name" value="{{ selected_collection }}">
+
+              <label for="collection_display_name">{{ t('manage.details_name') }}</label>
+              <input type="text" id="collection_display_name" name="collection_display_name"
+                     value="{{ details_name }}" required
+                     maxlength="{{ constants.MAX_COLLECTION_DISPLAY_NAME_LENGTH }}"
+                     placeholder="{{ t('manage.details_name_placeholder') }}">
+              <p class="muted field-hint">{{ t('manage.details_name_hint') }}</p>
+
+              <dl class="kv">
+                <dt>{{ t('manage.details_technical_name') }}</dt>
+                <dd class="mono">{{ selected_collection }}</dd>
+              </dl>
+              <p class="muted field-hint">{{ t('manage.details_name_locked') }}</p>
+
+              <label for="collection_description">{{ t('manage.details_description') }}</label>
+              <textarea id="collection_description" name="collection_description" rows="4"
+                        maxlength="{{ constants.MAX_COLLECTION_DESCRIPTION_LENGTH }}"
+                        placeholder="{{ t('manage.details_description_placeholder') }}">{{ details_description }}</textarea>
+
+              <p class="field-msg{% if details_error is defined and details_error %} field-msg--error{% endif %}" data-details-feedback role="status" aria-live="polite" {% if not (details_error is defined and details_error) %}hidden{% endif %}>{{ details_error if details_error is defined and details_error else '' }}</p>
+
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary btn--sm" data-details-submit data-loading-label="{{ t('manage.details_saving') }}">
+                  {{ t('manage.details_submit') }}
+                </button>
+              </div>
+            </form>
+          </section>
+
           <!-- Collection sharing within the organisation -->
           <section class="card manage-card sharing-card" id="collection-sharing">
             <div class="sharing-card__head">

@@ -12,6 +12,8 @@ served by tests/mock_sse_backend.py.
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -73,6 +75,7 @@ os.environ["UI_CONFIG_PATH"] = str(config_file)
 
 from fastapi.testclient import TestClient  # noqa: E402
 import server  # noqa: E402
+from sse_lib import SSEAPIError  # noqa: E402
 from core.answers import (  # noqa: E402
     Fragment,
     build_answer,
@@ -396,10 +399,12 @@ def check_multi_collection(client) -> None:
     check(
         "option (a) sends both collections, filters and a per-collection mode",
         per_coll.status_code == 200
-        and json.loads(sent_body.get("collection_names", "[]"))
-        == ["user_col", "user_strict"]
-        and sent_body.get("collection_name") == "user_col"
-        and sent_options.get("multi_collection_mode") == "per_collection"
+        # a selection is sent as a list of names (sse_lib), one collection
+        # alone keeps the collection_name field
+        and sent_body.get("collection_names") == ["user_col", "user_strict"]
+        and "collection_name" not in sent_body
+        # sse_lib keeps the mode next to the names, not inside the options
+        and sent_body.get("multi_collection_mode") == "per_collection"
         and sent_options.get("max_results") == 2
         and sent_options.get("categories") == ["a", "strict"]
         and sent_options.get("documents") == ["a.pdf", "strict.pdf"],
@@ -552,12 +557,13 @@ def check_multi_collection(client) -> None:
     global_limit = multi_post("global_limit", 3, generative=False)
     global_html = global_limit.text
     sent = last_request("POST", "api/search_with_options")
-    sent_options = json.loads(sent.get("body", {}).get("options", "{}"))
+    sent_body = sent.get("body", {})
+    sent_options = json.loads(sent_body.get("options", "{}"))
     hit_docs = re.findall(r'data-hit data-doc="([^"]*)"', global_html)
     check(
         "option (b) globally sorts and cuts results to max_results",
         global_limit.status_code == 200
-        and sent_options.get("multi_collection_mode") == "global_limit"
+        and sent_body.get("multi_collection_mode") == "global_limit"
         and sent_options.get("max_results") == 3
         and len(hit_docs) == 3
         and set(hit_docs) == {"doc-b.pdf", "doc-c.pdf", "doc-d.pdf"},
@@ -754,10 +760,9 @@ def check_chunking(client) -> None:
     sent = last_request("POST", "api/new_collection").get("body", {})
     check(
         "untouched chunking defaults are not sent to the engine",
-        response.status_code == 200
-        and "chunking" not in sent
-        and sent.get("strict_chunking") == "false"
-        and sent.get("lang") == "en",
+        response.status_code == 200 and "chunking" not in sent
+        # sse_lib sends JSON, so the switches are booleans and not form strings
+        and sent.get("strict_chunking") is False and sent.get("lang") == "en",
         str(sent),
     )
     summary = re.search(r'<dl class="kv">.*?</dl>', response.text, re.S)
@@ -788,10 +793,10 @@ def check_chunking(client) -> None:
     )
     sent = last_request("POST", "api/new_collection").get("body", {})
     check(
-        "edited chunking is sent as a JSON object with strict_chunking",
-        json.loads(sent.get("chunking", "{}"))
+        "edited chunking is sent as an object with strict_chunking",
+        sent.get("chunking")
         == {"max_tokens_in_chunk": 400, "number_of_overlap_tokens": 40}
-        and sent.get("strict_chunking") == "true",
+        and sent.get("strict_chunking") is True,
         str(sent),
     )
     summary = re.search(r'<dl class="kv">.*?</dl>', response.text, re.S)
@@ -1020,6 +1025,188 @@ def check_chunking(client) -> None:
     )
 
 
+def check_collection_naming(client) -> None:
+    """The name a collection is created under: the code name of the form, the
+    login of the user, and the cleaning into an identifier Milvus accepts."""
+    from core.naming import (
+        MILVUS_COLLECTION_NAME_MAX_LENGTH,
+        clean_collection_name,
+        collection_full_name,
+        is_clean_collection_name,
+    )
+
+    check(
+        "the code name becomes a Milvus identifier",
+        clean_collection_name("Moje dokumenty z 2024 (v2)!")
+        == "moje_dokumenty_z_2024_v2"
+        and clean_collection_name("  a__b...  ") == "a_b"
+        and clean_collection_name("ąęó Łśżźć Ź") == "aeo_lszzc_z"
+        and clean_collection_name("2024 raport") == "_2024_raport"
+        and clean_collection_name("!!!") == "",
+        "",
+    )
+    check(
+        "the name is capped at the Milvus limit",
+        len(clean_collection_name("x" * 400)) == MILVUS_COLLECTION_NAME_MAX_LENGTH
+        and len(clean_collection_name("7" * 400))
+        == MILVUS_COLLECTION_NAME_MAX_LENGTH
+        and clean_collection_name("user_docs_long", max_length=10) == "user_docs",
+        "",
+    )
+    check(
+        "the collection is named after its creator",
+        collection_full_name("jan.kowalski", "Moje dokumenty")
+        == "jan_kowalski_moje_dokumenty"
+        and collection_full_name("user", "docs") == "user_docs"
+        and collection_full_name("", "docs") == "docs"
+        and len(collection_full_name("u" * 300, "docs"))
+        == MILVUS_COLLECTION_NAME_MAX_LENGTH,
+        "",
+    )
+    check(
+        "an identifier is recognised as one",
+        is_clean_collection_name("user_docs")
+        and is_clean_collection_name(" user_docs ")
+        and not is_clean_collection_name("user docs")
+        and not is_clean_collection_name("user-docs")
+        and not is_clean_collection_name(""),
+        "",
+    )
+
+    # The form shows the name while it is typed, and app.js cleans it with the
+    # very same rule (collection_name.js, run in node below)
+    page = client.get("/collections").text
+    check(
+        "the new collection form previews the name and loads the client rule",
+        'data-collection-code-name data-username="user"' in page
+        and "data-collection-name-preview" in page
+        and "/static/js/collection_name.js" in page,
+        "",
+    )
+
+    node = shutil.which("node")
+    if not node:
+        check(
+            "the client rule is compared with the server one", True, "node missing"
+        )
+    else:
+        cases = [
+            "Moje dokumenty z 2024 (v2)!",
+            "  a__b...  ",
+            "ąęó Łśżźć Ź",
+            "Straße",
+            "Ünïcodé",
+            "2024 raport",
+            "7" * 400,
+            "x" * 400,
+            "docs.pdf",
+            "",
+            None,
+        ]
+        harness = (
+            "const fs = require('fs');\n"
+            f"eval(fs.readFileSync({str(BASE_DIR / 'app/static/js/collection_name.js')!r}, 'utf8'));\n"
+            "const cases = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+            "console.log(JSON.stringify(cases.map((c) => [\n"
+            "  cleanCollectionName(c[0]),\n"
+            "  collectionFullName(c[1], c[0]),\n"
+            "])));\n"
+        )
+        pairs = [[case, "user"] for case in cases]
+        result = subprocess.run(
+            [node, "-e", harness],
+            input=json.dumps(pairs),
+            capture_output=True,
+            text=True,
+        )
+        try:
+            answered = json.loads(result.stdout)
+        except ValueError:
+            answered = None
+        check(
+            "the client rule is compared with the server one",
+            answered is not None
+            and all(
+                answered[index]
+                == [
+                    clean_collection_name(pair[0]),
+                    collection_full_name("user", pair[0]),
+                ]
+                for index, pair in enumerate(pairs)
+            ),
+            result.stdout[:200] + result.stderr[:200],
+        )
+
+    # --- The form as the engine sees it ----------------------------------- #
+    response = client.post(
+        "/collections/new",
+        data={
+            "collection_name": "Moje dokumenty (v2)!",
+            "collection_display_name": "Moje dokumenty",
+            "embedder_index_type": "HNSW",
+            "embedder_model": "embedder-a",
+            "re_ranker_model": "reranker-a",
+        },
+    )
+    sent = last_request("POST", "api/new_collection").get("body", {})
+    check(
+        "a typed code name is cleaned before it reaches the engine",
+        sent.get("collection_name") == "user_moje_dokumenty_v2",
+        str(sent.get("collection_name")),
+    )
+    check(
+        "the summary shows the stored name and says it was cleaned",
+        response.status_code == 200
+        and "user_moje_dokumenty_v2" in response.text
+        and "Stored under a cleaned name" in response.text,
+        "",
+    )
+
+    # A clean code name is stored as it was typed and carries no note
+    response = client.post(
+        "/collections/new",
+        data={
+            "collection_name": "plain_name",
+            "collection_display_name": "Plain",
+            "embedder_index_type": "HNSW",
+            "embedder_model": "embedder-a",
+            "re_ranker_model": "reranker-a",
+        },
+    )
+    sent = last_request("POST", "api/new_collection").get("body", {})
+    check(
+        "a code name which is already an identifier is left alone",
+        sent.get("collection_name") == "user_plain_name",
+        str(sent.get("collection_name")),
+    )
+    summary = re.search(r'<dl class="kv">.*?</dl>', response.text, re.S)
+    summary = summary.group(0) if summary else ""
+    check(
+        "no cleaning note for a name which needed none",
+        "user_plain_name" in summary
+        and "Stored under a cleaned name" not in summary,
+        summary[:200],
+    )
+
+    # The engine answers with the name it stored; that name is what the page
+    # shows (an older engine may answer with none)
+    response = client.post(
+        "/collections/new",
+        data={
+            "collection_name": "docs",
+            "collection_display_name": "Docs",
+            "embedder_index_type": "HNSW",
+            "embedder_model": "embedder-a",
+            "re_ranker_model": "reranker-a",
+        },
+    )
+    check(
+        "the name the engine stored is the one shown",
+        response.status_code == 200 and "user_docs" in response.text,
+        "",
+    )
+
+
 def check_upload_metadata(client) -> None:
     """The original metadata file is forwarded, never added to files[]."""
     endpoint = "/documents/upload"
@@ -1075,8 +1262,12 @@ def check_upload_metadata(client) -> None:
         "Choose one metadata file" in response.text
         and last_request("POST", "api/upload_and_index_files") is sent,
     )
-    rejection = {"status": False, "errors": [{"error_code": "000001_DATA"}]}
-    with patch.object(server.sse_api_engine, "upload_files", return_value=rejection):
+    # the engine refuses the upload: sse_lib raises, the route reads its errors
+    rejection = SSEAPIError(
+        [{"error_code": "000001_DATA", "message": "Bad metadata file"}],
+        endpoint="upload_and_index_files",
+    )
+    with patch.object(server.sse_api_engine, "upload_files", side_effect=rejection):
         response = client.post(endpoint, data=data, files=[*documents, metadata])
     check(
         "engine upload rejection renders a hint about JSON and file coverage",
@@ -2213,6 +2404,329 @@ def check_collection_sharing(client) -> None:
         COLLECTIONS[:] = original
 
 
+DETAILS_KEYS = (
+    "manage.details_eyebrow",
+    "manage.details_heading",
+    "manage.details_desc",
+    "manage.details_name",
+    "manage.details_name_placeholder",
+    "manage.details_name_hint",
+    "manage.details_technical_name",
+    "manage.details_name_locked",
+    "manage.details_description",
+    "manage.details_description_placeholder",
+    "manage.details_submit",
+    "manage.details_saving",
+    "manage.details_saved",
+    "manage.details_error",
+    "manage.details_not_owner",
+    "manage.details_name_required",
+    "manage.details_name_too_long",
+    "manage.details_description_too_long",
+    "js.collection_details_saving",
+    "js.collection_details_error",
+)
+
+
+def check_collection_details(client) -> None:
+    """The display name and the description of a collection: the card of the
+    manage page, POST /collections/manage/details and the engine call behind it
+    (POST api/update_collection). The technical name is the name of the
+    collection in Milvus as well, so it is shown and never edited."""
+    import copy
+
+    from core import constants, i18n
+    from server import collection_details_error
+
+    def update_collection_calls() -> int:
+        return sum(
+            1
+            for entry in REQUEST_LOG
+            if entry["method"] == "POST"
+            and entry["path"].endswith("api/update_collection")
+        )
+
+    def details_card(html: str) -> str:
+        chunks = html.split('id="collection-details"')
+        return chunks[1].split("</section>")[0] if len(chunks) > 1 else ""
+
+    original = copy.deepcopy(COLLECTIONS)
+    try:
+        # 1. The card of the owner: the two editable texts, the ceilings of the
+        #    engine on their fields and the technical name read next to them
+        manage = client.get("/collections/manage?collection_name=user_col").text
+        card = details_card(manage)
+        technical_name = '<dd class="mono">user_col</dd>'
+        check(
+            "the manage page carries the details card of the collection",
+            'action="/collections/manage/details"' in card
+            and "data-collection-details-form" in card
+            and 'name="collection_display_name"' in card
+            and 'name="collection_description"' in card
+            and 'value="Moje dokumenty"' in card
+            and "Kolekcja użytkownika" in card
+            and technical_name in card
+            and ">Technical name</dt>" in card
+            and f'maxlength="{constants.MAX_COLLECTION_DISPLAY_NAME_LENGTH}"' in card
+            and f'maxlength="{constants.MAX_COLLECTION_DESCRIPTION_LENGTH}"' in card,
+            card[:400],
+        )
+
+        # 2. Both texts as JSON: what reached the engine and what came back
+        response = client.post(
+            "/collections/manage/details",
+            data={
+                "collection_name": "user_col",
+                "collection_display_name": "Moje dokumenty (2026)",
+                "collection_description": "Umowy i faktury za 2026 rok.",
+            },
+            headers={"Accept": "application/json"},
+        )
+        payload = response.json()
+        sent = last_request("POST", "api/update_collection").get("body", {})
+        check(
+            "the details are saved with update_collection and shown afterwards",
+            response.status_code == 200
+            and payload.get("status") is True
+            and payload.get("display_name") == "Moje dokumenty (2026)"
+            and payload.get("description") == "Umowy i faktury za 2026 rok."
+            and payload.get("message") == "The details of the collection were saved."
+            and sent.get("collection_name") == "user_col"
+            and sent.get("collection_display_name") == "Moje dokumenty (2026)"
+            and sent.get("collection_description") == "Umowy i faktury za 2026 rok."
+            and sent.get("lang") in ("en", "pl")
+            and "Moje dokumenty (2026)" in client.get("/collections").text,
+            f"{str(payload)[:200]} {str(sent)[:200]}",
+        )
+
+        # 3. A text the form did not carry is left alone; an empty description
+        #    clears the one which was there
+        response = client.post(
+            "/collections/manage/details",
+            data={"collection_name": "user_col", "collection_description": ""},
+            headers={"Accept": "application/json"},
+        )
+        payload = response.json()
+        sent = last_request("POST", "api/update_collection").get("body", {})
+        check(
+            "only the texts which were given are sent",
+            response.status_code == 200
+            and payload.get("display_name") == "Moje dokumenty (2026)"
+            and payload.get("description") == ""
+            and "collection_display_name" not in sent
+            and sent.get("collection_description") == ""
+            and "No description" in client.get("/collections").text,
+            f"{str(payload)[:200]} {str(sent)[:200]}",
+        )
+
+        # 4. The same route without JS: the page comes back with the message
+        #    and with the texts as they are stored
+        response = client.post(
+            "/collections/manage/details",
+            data={
+                "collection_name": "user_col",
+                "collection_display_name": "Moje dokumenty",
+                "collection_description": "Kolekcja użytkownika",
+            },
+        )
+        card = details_card(response.text)
+        check(
+            "the form without JS comes back with the saved texts",
+            response.status_code == 200
+            and "The details of the collection were saved." in response.text
+            and 'value="Moje dokumenty"' in card
+            and "Kolekcja użytkownika" in card,
+            card[:400],
+        )
+
+        # 5. Refused before the engine: an empty display name and one over the
+        #    ceiling of the engine (the field carries maxlength for a browser,
+        #    a hand-written request has to be turned away as well)
+        before = update_collection_calls()
+        name_limit = constants.MAX_COLLECTION_DISPLAY_NAME_LENGTH
+        blank = client.post(
+            "/collections/manage/details",
+            data={
+                "collection_name": "user_col",
+                "collection_display_name": "   ",
+                "collection_description": "Opis zostaje wpisany.",
+            },
+            headers={"Accept": "application/json"},
+        )
+        too_long = client.post(
+            "/collections/manage/details",
+            data={
+                "collection_name": "user_col",
+                "collection_display_name": "x"
+                * (constants.MAX_COLLECTION_DISPLAY_NAME_LENGTH + 1),
+            },
+            headers={"Accept": "application/json"},
+        )
+        check(
+            "an empty display name is refused before the engine is called",
+            blank.status_code == 400
+            and blank.json().get("error") == "The display name cannot be empty."
+            and update_collection_calls() == before,
+            str(blank.text)[:200],
+        )
+        check(
+            "a display name over the ceiling of the engine is refused",
+            too_long.status_code == 400
+            and too_long.json().get("error")
+            == f"The display name is at most {name_limit} characters long."
+            and update_collection_calls() == before,
+            str(too_long.text)[:200],
+        )
+
+        # 6. The refused edit comes back with what was typed, not with the
+        #    stored texts
+        response = client.post(
+            "/collections/manage/details",
+            data={
+                "collection_name": "user_col",
+                "collection_display_name": "   ",
+                "collection_description": "Opis zostaje wpisany.",
+            },
+        )
+        card = details_card(response.text)
+        check(
+            "a refused edit comes back with the texts which were typed",
+            "The display name cannot be empty." in card
+            and re.search(r'name="collection_display_name"\s+value=""', card)
+            and "Opis zostaje wpisany." in card,
+            card[:400],
+        )
+
+        # 7. The engine refuses a collection which is not owned by the caller,
+        #    however it is named there
+        COLLECTIONS.append(
+            {
+                "name": "jan_shared_details",
+                "display_name": "Kolekcja-Jana",
+                "description": "Udostępniona bez prawa edycji",
+                "created_on": "2026-03-01T10:00:00Z",
+                "owner": "jan_kowalski",
+                "is_owner": False,
+                "can_edit": False,
+                "sharing": {
+                    "scope": "organisation",
+                    "shared_with_organisation": True,
+                    "shared_users": [],
+                    "shared_users_count": 0,
+                    "shared_groups": [],
+                    "permission": "read",
+                },
+            }
+        )
+        unknown = client.post(
+            "/collections/manage/details",
+            data={"collection_name": "no_such_col", "collection_description": "X"},
+            headers={"Accept": "application/json"},
+        )
+        shared = client.post(
+            "/collections/manage/details",
+            data={
+                "collection_name": "jan_shared_details",
+                "collection_display_name": "Podrobiona nazwa",
+            },
+            headers={"Accept": "application/json"},
+        )
+        owner_only = "Only the owner of the collection can change its details."
+        check(
+            "an unknown or shared collection is answered with the owner message",
+            unknown.status_code == 403
+            and unknown.json().get("error") == owner_only
+            and shared.status_code == 403
+            and shared.json().get("error") == owner_only,
+            f"{str(unknown.text)[:200]} {str(shared.text)[:200]}",
+        )
+        shared_page = client.get(
+            "/collections/manage?collection_name=jan_shared_details"
+        ).text
+        check(
+            "a collection which is only shared with the caller has no details card",
+            'id="collection-sharing"' in shared_page
+            and "collection-details" not in shared_page,
+            shared_page[:300],
+        )
+
+        # 8. The refusal of the engine, as the route reads it
+        translator = i18n.Translator("en")
+        check(
+            "the refusal of the engine becomes a message of the interface",
+            collection_details_error(
+                [
+                    {
+                        "error_code": "e__data_502",
+                        "message": "Invalid parameters!",
+                    }
+                ],
+                translator,
+            )
+            == ("Invalid parameters!", 400)
+            and collection_details_error(
+                [
+                    {
+                        "error_code": "000002___chat",
+                        "message": "Given collection does not exist!",
+                    }
+                ],
+                translator,
+            )
+            == (owner_only, 403)
+            and collection_details_error([], translator)
+            == ("The details of the collection were not saved.", 400),
+            "",
+        )
+
+        # 9. The endpoint is configured and the texts exist in both languages
+        shipped = json.loads(
+            (BASE_DIR / "configs/ui-configuration.json").read_text(encoding="utf-8")
+        )
+        check(
+            "update_collection is read from the configuration",
+            shipped["api_hosts"]["semantic_search_engine"]["ep"].get(
+                "update_collection"
+            )
+            == "api/update_collection"
+            and server.sse_api_engine._paths.get("update_collection")
+            == "api/update_collection",
+            "",
+        )
+        en, pl = i18n.catalog("en"), i18n.catalog("pl")
+        check(
+            "the details texts exist in both languages",
+            all(
+                isinstance(en.get(key), str)
+                and en[key]
+                and isinstance(pl.get(key), str)
+                and pl[key]
+                and en[key] != pl[key]
+                for key in DETAILS_KEYS
+            ),
+            str([key for key in DETAILS_KEYS if key not in en or key not in pl]),
+        )
+
+        # 10. Unauthenticated JSON request -> 401
+        with TestClient(server.app) as anon:
+            anon_resp = anon.post(
+                "/collections/manage/details",
+                data={
+                    "collection_name": "user_col",
+                    "collection_display_name": "Podrobiona nazwa",
+                },
+                headers={"Accept": "application/json"},
+            )
+            check(
+                "the details endpoint requires authentication",
+                anon_resp.status_code == 401
+                and anon_resp.json().get("login") is True,
+                str(anon_resp.status_code),
+            )
+    finally:
+        COLLECTIONS[:] = original
+
+
 def main() -> int:
     with TestClient(server.app) as client:
         # --- Login page / auth guard --------------------------------------- #
@@ -2547,7 +3061,11 @@ def main() -> int:
             "preview pulls the whole content of the document from the engine",
             preview.status_code == 200
             and asked.get("query", {})
-            == {"collection_name": "user_col", "document_name": "a.pdf"}
+            == {
+                "collection_name": "user_col",
+                "document_name": "a.pdf",
+                "lang": "en",
+            }
             and asked.get("auth") == "Token test-token-123",
             str(asked.get("query")),
         )
@@ -2579,14 +3097,11 @@ def main() -> int:
             "the pages of the engine win over its stitched content",
             server.document_preview_body(
                 {
-                    "status": True,
-                    "body": {
-                        "content": "raz\n\ndwa",
-                        "pages": [
-                            {"page": 1, "content": "raz"},
-                            {"page": 2, "content": "dwa"},
-                        ],
-                    },
+                    "content": "raz\n\ndwa",
+                    "pages": [
+                        {"page": 1, "content": "raz"},
+                        {"page": 2, "content": "dwa"},
+                    ],
                 }
             )
             == (
@@ -2597,15 +3112,13 @@ def main() -> int:
         )
         check(
             "the page window of an answer is read from its own fields",
-            server.document_preview_window(
-                {"status": True, "body": {"total_pages": 3, "truncated": True}}
-            )
+            server.document_preview_window({"total_pages": 3, "truncated": True})
             == {"total_pages": 3, "partial": True}
             and server.document_preview_window(
-                {"status": True, "body": {"total_pages": 2, "truncated": False}}
+                {"total_pages": 2, "truncated": False}
             )
             == {"total_pages": 2, "partial": False}
-            and server.document_preview_window({"status": True, "body": {}})
+            and server.document_preview_window({})
             == {"total_pages": 0, "partial": False},
             "",
         )
@@ -2732,6 +3245,7 @@ def main() -> int:
                 "collection_name": "user_col",
                 "documents[]": ["a.pdf"],
                 "use_in_search": False,
+                "lang": "pl",
             },
             f"{payload} {sent.get('body')}",
         )
@@ -2999,6 +3513,7 @@ def main() -> int:
         )
 
         check_chunking(client)
+        check_collection_naming(client)
         check_indexing(client)
         check_upload_metadata(client)
 
@@ -3353,7 +3868,7 @@ def main() -> int:
         gen_sent = last_request("POST", "api/generative_answer")
         check(
             "generative answer called",
-            gen_sent.get("body", {}).get("query_response_id") == "42",
+            gen_sent.get("body", {}).get("query_response_id") == 42,
             str(gen_sent.get("body")),
         )
         check(
@@ -3369,7 +3884,7 @@ def main() -> int:
         sent = last_request("POST", "api/rate_generative_answer")
         check(
             "rating sent",
-            sent.get("body", {}).get("rate_value") == "4"
+            sent.get("body", {}).get("rate_value") == 4
             and sent.get("body", {}).get("rate_comment") == "fajnie",
             str(sent.get("body")),
         )
@@ -3594,8 +4109,8 @@ def main() -> int:
             "rating a history entry rates its answer and goes back to it",
             rated.status_code == 303
             and rated.headers.get("location") == "/search/history/42"
-            and rate_sent.get("body", {}).get("answer_response_id") == "98"
-            and rate_sent.get("body", {}).get("rate_value") == "2",
+            and rate_sent.get("body", {}).get("answer_response_id") == 98
+            and rate_sent.get("body", {}).get("rate_value") == 2,
             str(rate_sent.get("body")),
         )
         plain_entry = client.get("/search/history/41").text
@@ -3640,7 +4155,8 @@ def main() -> int:
             deleted_history.status_code == 303
             and deleted_history.headers.get("location")
             == "/search?history_delete=success&collection_name=user_col"
-            and delete_sent.get("body", {}).get("query_response_id") == 41
+            # the id of a stored search is sent in the list the engine reads
+            and delete_sent.get("body", {}).get("query_response_ids[]") == [41]
             and delete_sent.get("auth") == "Token test-token-123"
             and "The search was removed from history." in history_after_delete.text
             and 'href="/search/history/41"' not in history_after_delete.text
@@ -3918,7 +4434,7 @@ def main() -> int:
             "chat backend receives the full selection, aggregation mode and filters",
             new_chat_req.get("body", {}).get("collection_names")
             == ["user_col", "user_strict"]
-            and new_chat_req.get("body", {}).get("collection_name") == "user_col"
+            and "collection_name" not in new_chat_req.get("body", {})
             and new_chat_req.get("body", {}).get("multi_collection_mode")
             == "per_collection"
             and add_msg_req.get("body", {}).get("collection_names")
@@ -3986,6 +4502,9 @@ def main() -> int:
 
         # --- Sharing a collection within the organisation -------------------- #
         check_collection_sharing(client)
+
+        # --- The name and the description of a collection -------------------- #
+        check_collection_details(client)
 
         response = client.get("/logout", follow_redirects=False)
         check(

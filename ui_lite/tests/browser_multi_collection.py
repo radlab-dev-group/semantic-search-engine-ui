@@ -6,13 +6,13 @@ import socket
 import threading
 import time
 
-import httpx
 import pytest
 import uvicorn
 
 from app.main import create_app
 from tests.conftest import calls
 from tests.mock_backend import server as mock
+from tests.sse_transport import ASGIBridge
 
 pw = pytest.importorskip("playwright.sync_api")
 expect = pw.expect
@@ -21,7 +21,7 @@ AI, HR = "regulacje_ai", "polityki_hr"
 
 @pytest.fixture
 def front_url(settings, backend_log):
-    app = create_app(settings, transport=httpx.ASGITransport(app=mock.app))
+    app = create_app(settings, transport=ASGIBridge(mock.app, settings))
     server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

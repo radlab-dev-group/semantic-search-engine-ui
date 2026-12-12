@@ -6,9 +6,9 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import httpx
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
+from sse_lib.transport import Transport
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.core.api_client import ApiClient
@@ -23,7 +23,7 @@ log = logging.getLogger("ui")
 
 def create_app(
     settings: Settings | None = None,
-    transport: httpx.AsyncBaseTransport | None = None,
+    transport: Transport | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     for warning in settings.warnings:

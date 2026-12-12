@@ -12,9 +12,9 @@ Application routes:
     /search/history    -> Search history per collection
 
 Run with:
-    cd fastapi_ui && bash run.sh
+    cd ui_admin && bash run.sh
 or:
-    cd fastapi_ui && uvicorn server:app --host 0.0.0.0 --port 8000
+    cd ui_admin && uvicorn server:app --host 0.0.0.0 --port 8123
 """
 
 import datetime
@@ -47,19 +47,27 @@ from core.answers import (
     extract_state_results,
     render_plain,
 )
-from core.api import SemanticSearchEngineAPI
+from core.api import EngineApi
 from core.markdown import render_markdown
+from core.naming import collection_full_name, is_clean_collection_name
 from core.state_store import (
     LAST_QUERY_RESPONSE_ID,
     LAST_SEARCH_PARAMS,
     PENDING_GENERATIONS,
 )
 from core.state_store import clear_state, get_state, set_state
+from sse_lib import (
+    Collection,
+    CollectionSharing,
+    DocumentRef,
+    OrganisationMember,
+)
+from sse_lib.exceptions import SSEError
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
 )
-logger = logging.getLogger("fastapi_ui")
+logger = logging.getLogger("sse_ui")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get(
@@ -88,8 +96,9 @@ templates.env.globals["languages"] = i18n.LANGUAGES
 templates.env.filters["markdown"] = lambda text: Markup(render_markdown(text))
 templates.env.filters["render_plain"] = lambda text: Markup(render_plain(text))
 
-# Single API client shared by all routes (mirrors pages/src/constants.py)
-sse_api_engine = SemanticSearchEngineAPI(config_path=CONFIG_PATH)
+# Single client of the engine shared by all routes; it keeps one
+# sse_lib.SSEClient per token and language (core/api.py).
+sse_api_engine = EngineApi(config_path=CONFIG_PATH)
 
 
 # --------------------------------------------------------------------------- #
@@ -178,17 +187,49 @@ def render_page(
 
 
 def render_api_error(
-    request: Request, result, status_code: int = 502
+    request: Request, errors, status_code: int = 502
 ) -> HTMLResponse:
-    """Render error response page."""
-    errors = result.get("errors", []) if isinstance(result, dict) else []
+    """Render the ``errors[]`` an engine call reported as a page."""
+    errors = list(errors or [])
     return render_page(
         request,
         "error.html",
         status_code=status_code,
-        error_result=result,
+        error_result={"status": False, "errors": errors},
         errors=errors,
     )
+
+
+def call_engine(action, *args, optional: bool = False, **kwargs):
+    """One call of the engine: its answer, or the errors it reported.
+
+    Every method of :class:`core.api.EngineApi` raises when the engine
+    refused - ``SSEAPIError``, which carries the ``errors[]`` of the answer -
+    or when the engine could not be reached (``SSETransportError``), so a
+    route reads ``body, errors = call_engine(...)`` and answers with the
+    errors when the list is not empty.
+
+    ``optional`` is for the calls a page can do without - the progress of an
+    indexing, the history of the searches, the defaults of a form: whatever
+    goes wrong there is logged and answered with the errors, so the page
+    renders without that panel instead of with an error page.
+    """
+    try:
+        return action(*args, **kwargs), []
+    except SSEError as error:
+        errors = getattr(error, "errors", None)
+        if isinstance(errors, list):
+            return None, errors
+        return None, [{"message": str(error)}]
+    except Exception as error:  # noqa: BLE001 - an optional call only
+        if not optional:
+            raise
+        logger.warning(
+            "Cannot call the engine (%s): %s",
+            getattr(action, "__name__", action),
+            error,
+        )
+        return None, [{"message": str(error)}]
 
 
 # Upload limits (in MB, per single uploaded file/part)
@@ -308,34 +349,31 @@ def collection_chunking(metadata) -> dict:
     }
 
 
-def fetch_chunking_defaults(token: str) -> dict | None:
-    """``chunking_defaults`` of GET filter_options: what the engine uses for
+def fetch_chunking_defaults(token: str, lang: str | None = None) -> dict | None:
+    """``chunking_defaults`` of the filter options: what the engine uses for
     a collection without a declared chunking. ``None`` when unavailable."""
-    try:
-        result = sse_api_engine.filter_options(token=token)
-    except Exception as error:  # the page is still usable without them
-        logger.warning("Cannot fetch chunking defaults: %s", error)
-        return None
-    if not isinstance(result, dict) or not result.get("status"):
-        return None
-    body = result.get("body") or {}
-    return (
-        parse_chunking(body.get("chunking_defaults"))
-        if isinstance(body, dict)
-        else None
+    options, errors = call_engine(
+        sse_api_engine.list_filter_options, token, lang, optional=True
     )
+    if errors:
+        # the page is still usable without them: the form shows the chunking
+        # of the collection alone
+        logger.warning("Cannot fetch the chunking defaults: %s", errors)
+        return None
+    body = options if isinstance(options, dict) else {}
+    return parse_chunking(body.get("chunking_defaults"))
 
 
-def chunking_error(result) -> dict | None:
-    """First chunking error of an engine answer.
+def chunking_error(errors) -> dict | None:
+    """First chunking error of an engine call.
 
     Returns ``{"code": "too_long" | "mismatch", "message": str}`` - the message
     comes from the engine (already in the language asked for with ``lang``) -
     or ``None`` when the answer carries no such error.
     """
-    if not isinstance(result, dict):
+    if not isinstance(errors, list):
         return None
-    for error in result.get("errors") or []:
+    for error in errors:
         if not isinstance(error, dict):
             continue
         code = CHUNKING_ERROR_CODES.get(str(error.get("error_code") or "").strip())
@@ -353,13 +391,16 @@ SHARING_ERROR_CODES = {
     "000002___chat": "not_owner",
     "COLLECTION_NOT_FOUND": "not_owner",
 }
+# An edit of a collection is owner-only, so the engine reports a collection
+# which is merely shared with the caller (and an unknown name) the same way
+COLLECTION_NOT_OWNED_CODES = frozenset({"000002___chat", "COLLECTION_NOT_FOUND"})
 
 
-def is_read_only_error(result) -> bool:
+def is_read_only_error(errors) -> bool:
     """True when the engine refused indexing on a read-only shared collection."""
-    if not isinstance(result, dict):
+    if not isinstance(errors, list):
         return False
-    for error in result.get("errors") or []:
+    for error in errors:
         if not isinstance(error, dict):
             continue
         raw = str(error.get("error_code") or error.get("code") or "").strip()
@@ -368,11 +409,11 @@ def is_read_only_error(result) -> bool:
     return False
 
 
-def sharing_error_info(result) -> dict | None:
-    """Mapped sharing error ``{"code": ..., "message": ...}`` from engine reply."""
-    if not isinstance(result, dict):
+def sharing_error_info(errors) -> dict | None:
+    """Mapped sharing error ``{"code": ..., "message": ...}`` of an engine call."""
+    if not isinstance(errors, list):
         return None
-    for error in result.get("errors") or []:
+    for error in errors:
         if not isinstance(error, dict):
             continue
         raw = str(error.get("error_code") or error.get("code") or "").strip()
@@ -381,6 +422,29 @@ def sharing_error_info(result) -> dict | None:
             msg = str(error.get("message") or error.get("msg") or "").strip()
             return {"code": mapped, "message": msg}
     return None
+
+
+def collection_details_error(errors, t) -> tuple[str, int]:
+    """Why ``POST update_collection`` was refused: the message shown to the
+    person and the HTTP status of the JSON answer.
+
+    The engine answers with a message in the language of the caller, which is
+    the better text for a refused text; a collection which is not owned comes
+    back as "does not exist" though, so it is answered with a message of the
+    UI which says what happened.
+    """
+    if isinstance(errors, list):
+        for error in errors:
+            if not isinstance(error, dict):
+                continue
+            code = str(error.get("error_code") or error.get("code") or "").strip()
+            if code in COLLECTION_NOT_OWNED_CODES:
+                return t("manage.details_not_owner"), 403
+            message = str(error.get("message") or error.get("msg") or "").strip()
+            if message:
+                return message, 400
+            break
+    return t("manage.details_error"), 400
 
 
 def parse_indexing_options(form: FormData) -> dict:
@@ -418,22 +482,6 @@ def parse_indexing_options(form: FormData) -> dict:
 # --------------------------------------------------------------------------- #
 # Data preparation
 # --------------------------------------------------------------------------- #
-def _clean_collection_part(name: str) -> str:
-    return (
-        name.replace(" ", "_")
-        .replace("'", "")
-        .replace('"', "")
-        .replace(".", "_")
-        .replace("\t", "_")
-    )
-
-
-def proper_collection_name(orig_col_name: str, username_str: str) -> str:
-    prefix = _clean_collection_part(username_str)
-    name = _clean_collection_part(orig_col_name)
-    return f"{prefix}_{name}"
-
-
 def format_count(value) -> str:
     """Count with a space as the thousands separator ("12 000")."""
     try:
@@ -449,10 +497,6 @@ def format_generation_time(seconds) -> str | None:
         return str(datetime.timedelta(seconds=float(seconds)))
     except (TypeError, ValueError):
         return str(seconds)
-
-
-def fetch_collections(token: str) -> dict:
-    return sse_api_engine.list_user_collections(token=token)
 
 
 def format_created_on(value) -> str:
@@ -488,19 +532,16 @@ def format_created_on_time(value) -> str:
         return text
 
 
-def collection_models(entry: dict) -> dict:
+def collection_models(collection: Collection) -> dict:
     """Embedder and reranker model names assigned to the collection.
 
-    Checks top-level fields as well as ``metadata_json`` if present.
+    The engine names them differently in the different answers, so the fields
+    of the collection as well as those of its ``metadata_json`` are checked.
     """
-    metadata = entry.get("metadata_json")
-    if isinstance(metadata, str):
-        try:
-            metadata = json.loads(metadata)
-        except ValueError:
-            metadata = None
+    metadata = collection.metadata_json
     if not isinstance(metadata, dict):
         metadata = {}
+    entry = collection.raw if isinstance(collection.raw, dict) else {}
 
     sources = [
         entry,
@@ -566,105 +607,103 @@ def collection_models(entry: dict) -> dict:
     }
 
 
-def collection_row(entry) -> dict | None:
-    """One entry of ``collections`` as a table row.
+def collection_row(collection: Collection) -> dict | None:
+    """One collection of the engine as a table row.
 
-    Same fields as ``sse_lib.models.Collection``, i.e. what
-    ``SSEClient.list_collections()`` of ../semantic-search-engine/sse_lib
-    returns; entries without a name are skipped.
+    The card reads it, ``app.js`` fills its selects with it; a collection
+    without a name is skipped.
     """
-    if not isinstance(entry, dict):
-        entry = {"name": entry}
-    name = str(entry.get("name") or "").strip()
+    name = str(collection.name or "").strip()
     if not name:
         return None
     return {
-        "id": entry.get("id"),
+        "id": collection.id,
         "name": name,
-        "display_name": str(entry.get("display_name") or "").strip() or name,
-        "description": str(entry.get("description") or "").strip(),
-        "created_on": format_created_on(entry.get("created_on")),
+        "display_name": str(collection.display_name or "").strip() or name,
+        "description": str(collection.description or "").strip(),
+        "created_on": format_created_on(collection.created_on),
         # counters of GET collections: None = an engine which does not send
         # them yet (before 0.1.5), the card then shows nothing instead of a 0
-        "document_count": as_int(entry.get("document_count")),
-        "active_document_count": as_int(entry.get("active_document_count")),
+        "document_count": collection.document_count,
+        "active_document_count": collection.active_document_count,
         # chunking: None = no declaration yet (metadata_json is null)
-        **collection_chunking(entry.get("metadata_json")),
+        **collection_chunking(collection.metadata_json),
         # vector models: embedder and reranker assigned to the collection
-        **collection_models(entry),
+        **collection_models(collection),
         # search / RAG settings saved on the collection (set_collection_options)
-        **collection_profiles(entry),
+        **collection_profiles(collection),
         # ownership and organisation/user sharing state
-        **collection_sharing(entry),
+        **collection_sharing(collection),
     }
 
 
-def collection_sharing(entry: dict) -> dict:
-    """Ownership, write access and sharing state reported by ``GET collections``."""
-    raw_is_owner = entry.get("is_owner")
-    is_owner = bool(raw_is_owner) if isinstance(raw_is_owner, bool) else True
-    raw_can_edit = entry.get("can_edit")
-    can_edit = bool(raw_can_edit) if isinstance(raw_can_edit, bool) else is_owner
-    owner = str(entry.get("owner") or "").strip()
+def collection_sharing(collection: Collection) -> dict:
+    """Ownership, write access and sharing state of a collection."""
+    # None: an engine which does not report them yet, and a collection of the
+    # caller is one it may edit
+    is_owner = True if collection.is_owner is None else collection.is_owner
+    can_edit = is_owner if collection.can_edit is None else collection.can_edit
+    return {
+        "owner": str(collection.owner or "").strip(),
+        "is_owner": is_owner,
+        "can_edit": True if is_owner else can_edit,
+        "sharing": sharing_state(collection.sharing),
+    }
 
-    raw_sharing = entry.get("sharing")
-    sharing_dict = raw_sharing if isinstance(raw_sharing, dict) else {}
+
+def sharing_state(sharing) -> dict:
+    """Who sees the collection and what they may do with it, as the card and
+    the sharing form read it: the ``CollectionSharing`` of ``GET collections``
+    and of ``POST set_collection_sharing``."""
+    sharing = (
+        sharing if isinstance(sharing, CollectionSharing) else CollectionSharing()
+    )
     shared_users = [
         str(u).strip()
-        for u in (sharing_dict.get("shared_users") or [])
+        for u in (sharing.shared_users or [])
         if isinstance(u, str) and str(u).strip()
     ]
     shared_groups = [
         str(g).strip()
-        for g in (sharing_dict.get("shared_groups") or [])
+        for g in (sharing.shared_groups or [])
         if isinstance(g, str) and str(g).strip()
     ]
-    scope = str(sharing_dict.get("scope") or "private").strip()
+    scope = str(sharing.scope or "private").strip()
     if scope not in ("private", "organisation", "users", "groups"):
         scope = "private"
-    permission = str(sharing_dict.get("permission") or "read").strip()
+    permission = str(sharing.permission or "read").strip()
     if permission not in ("read", "write"):
         permission = "read"
-    raw_count = as_int(sharing_dict.get("shared_users_count"))
     return {
-        "owner": owner,
-        "is_owner": is_owner,
-        "can_edit": True if is_owner else can_edit,
-        "sharing": {
-            "scope": scope,
-            "shared_with_organisation": bool(
-                sharing_dict.get("shared_with_organisation")
-            )
-            or scope == "organisation",
-            "shared_users": shared_users,
-            "shared_users_count": (
-                len(shared_users) if raw_count is None else max(0, raw_count)
-            ),
-            "shared_groups": shared_groups,
-            "permission": permission,
-        },
+        "scope": scope,
+        "shared_with_organisation": bool(sharing.shared_with_organisation)
+        or scope == "organisation",
+        "shared_users": shared_users,
+        "shared_users_count": (
+            max(0, sharing.shared_users_count or len(shared_users))
+        ),
+        "shared_groups": shared_groups,
+        "permission": permission,
     }
 
 
-def fetch_organisation_users(token: str, lang: str = "pl") -> list[dict]:
+def fetch_organisation_users(token: str, lang: str | None = None) -> list[dict]:
     """Colleagues in the caller's organisation for the sharing user picker."""
-    try:
-        result = sse_api_engine.list_organisation_users(token=token, lang=lang)
-    except Exception:
+    members, errors = call_engine(
+        sse_api_engine.list_organisation_users, token, lang, optional=True
+    )
+    if errors:
+        logger.warning("Cannot fetch the organisation users: %s", errors)
         return []
-    if not isinstance(result, dict) or not result.get("status"):
-        return []
-    body = result.get("body") if isinstance(result.get("body"), dict) else {}
-    current_user = str(body.get("current_user") or "").strip()
     colleagues = []
-    for entry in body.get("users") or []:
-        if not isinstance(entry, dict):
+    for member in members or []:
+        if not isinstance(member, OrganisationMember):
             continue
-        username = str(entry.get("username") or "").strip()
-        if not username or entry.get("is_self") or username == current_user:
+        username = str(member.username or "").strip()
+        if not username or member.is_self:
             continue
-        display_name = str(entry.get("display_name") or "").strip() or username
-        email = str(entry.get("email") or "").strip()
+        display_name = str(member.display_name or "").strip() or username
+        email = str(member.email or "").strip()
         colleagues.append(
             {
                 "username": username,
@@ -675,7 +714,7 @@ def fetch_organisation_users(token: str, lang: str = "pl") -> list[dict]:
     return colleagues
 
 
-def collection_profiles(entry: dict) -> dict:
+def collection_profiles(collection: Collection) -> dict:
     """The settings a collection saved, as ``GET collections`` reports them.
 
     ``metadata_json`` holds only what was saved; the complete
@@ -683,36 +722,33 @@ def collection_profiles(entry: dict) -> dict:
     are filled with the defaults of the engine, so they are only the sign
     that the engine keeps settings on its collections at all.
     """
-    search, generation = collection_settings.saved_profiles(
-        entry.get("metadata_json")
-    )
+    search, generation = collection_settings.saved_profiles(collection.metadata_json)
     return {
         "search_profile": search,
         "generation_profile": generation,
         "profiles_supported": (
-            "default_search_options" in entry
-            or "default_generation_options" in entry
+            "default_search_options" in collection.raw
+            or "default_generation_options" in collection.raw
         ),
     }
 
 
-def fetch_collection_rows(token: str) -> dict:
+def fetch_collection_rows(token: str, lang: str | None = None) -> dict:
     """Collections of the user (and of its organisation) prepared for display.
 
-    Wraps ``GET api/collections`` - the call behind
-    ``sse_lib.SSEClient.list_collections()`` - and keeps the order returned by
-    the engine (own collections first, then the organisational ones).
+    Keeps the order the engine answers with (own collections first, then the
+    organisational ones); ``error`` carries the ``errors[]`` of a refusal.
     """
-    result = fetch_collections(token)
-    if "status" in result and not result["status"]:
-        return {"error": result}
-    body = result.get("body") or {}
-    entries = body.get("collections") if isinstance(body, dict) else []
-    rows = [row for row in (collection_row(entry) for entry in entries or []) if row]
+    collections, errors = call_engine(sse_api_engine.list_collections, token, lang)
+    if errors:
+        return {"error": errors}
+    rows = [row for row in (collection_row(c) for c in collections or []) if row]
     return {"collections": rows}
 
 
-def collection_indexing(token: str, collection_name: str) -> dict | None:
+def collection_indexing(
+    token: str, collection_name: str, lang: str | None = None
+) -> dict | None:
     """The running job of a collection as the bar of its card.
 
     ``None`` when the engine has no ``api/indexing_status``, the call fails,
@@ -721,7 +757,7 @@ def collection_indexing(token: str, collection_name: str) -> dict | None:
     and the numbers ``app.js`` watches (``percent`` and ``finished``) so it
     can reload the page only when something changed.
     """
-    status = fetch_indexing_status(token, collection_name)
+    status = fetch_indexing_status(token, collection_name, lang=lang)
     if not status:
         return None
     job = status.get("job")
@@ -735,86 +771,96 @@ def collection_indexing(token: str, collection_name: str) -> dict | None:
     }
 
 
-def fetch_collection_filters(token: str, collection_names: list[str]) -> dict:
+def fetch_collection_filters(
+    token: str, collection_names: list[str], lang: str | None = None
+) -> dict:
     """Unions of the filter names used in search in the selected collections."""
     categories: set[str] = set()
     documents: set[str] = set()
     for name in collection_names:
-        categories_result = sse_api_engine.list_categories_from_collection(
-            token=token, collection_name=name
+        listed, _errors = call_engine(
+            sse_api_engine.list_categories, token, name, lang
         )
-        if categories_result.get("status"):
-            raw = (categories_result.get("body") or {}).get("categories") or []
-            categories.update(cat for cat in raw if isinstance(cat, str) and cat)
+        categories.update(
+            cat for cat in listed or [] if isinstance(cat, str) and cat
+        )
 
-        documents_result = sse_api_engine.list_documents_from_collection(
-            token=token, collection_name=name
+        entries, _errors = call_engine(
+            sse_api_engine.list_documents, token, name, lang
         )
-        if documents_result.get("status"):
-            raw = (documents_result.get("body") or {}).get("documents") or []
-            documents.update(
-                doc["name"]
-                for doc in raw
-                if doc.get("name") and doc.get("use_in_search", True) is not False
-            )
+        documents.update(
+            entry.name
+            for entry in entries or []
+            if isinstance(entry, DocumentRef)
+            and entry.name
+            and entry.use_in_search is not False
+        )
 
     return {"categories": sorted(categories), "documents": sorted(documents)}
 
 
-def document_row(entry) -> dict | None:
+def document_row(entry: DocumentRef) -> dict | None:
     """One document of the collection with its ``use_in_search`` flag.
 
     An engine which does not report the flag lists only the documents used in
     the search, so a missing flag means "enabled".
     """
-    if not isinstance(entry, dict):
-        entry = {"name": entry}
-    name = str(entry.get("name") or "").strip()
+    name = str(entry.name or "").strip()
     if not name:
         return None
-    flag = entry.get("use_in_search", True)
-    if isinstance(flag, str):
-        flag = flag.strip().lower() not in ("false", "0", "no", "off", "")
-    return {**entry, "name": name, "use_in_search": bool(flag)}
-
-
-def fetch_indexing_status(
-    token: str, collection_name: str = "", job_id: int | None = None
-) -> dict | None:
-    """Progress of the indexing of a collection (its newest job) or of one job.
-
-    Wraps ``GET api/indexing_status``. ``None`` when the question cannot be
-    answered - an engine without the endpoint, a failing call, a collection
-    without indexing - so a page is rendered without the progress panel.
-    """
-    if not collection_name and job_id is None:
-        return None
-    try:
-        response = sse_api_engine.indexing_status(
-            token=token, collection_name=collection_name, job_id=job_id
-        )
-    except Exception as error:  # the panel must not break the page
-        logger.warning("Cannot fetch the indexing status: %s", error)
-        return None
-    if not isinstance(response, dict) or response.get("status") is False:
-        return None
-    body = response.get("body")
-    if not isinstance(body, dict):
-        return None
     return {
-        "job": body.get("job") if isinstance(body.get("job"), dict) else None,
-        "documents": [
-            document
-            for document in body.get("documents") or []
-            if isinstance(document, dict)
-        ],
-        "pending_documents": int(body.get("pending_documents") or 0),
+        **entry.raw,
+        "name": name,
+        "use_in_search": (
+            True if entry.use_in_search is None else entry.use_in_search
+        ),
     }
 
 
-def fetch_manage_collection_context(token: str, collection_name: str = "") -> dict:
+def fetch_indexing_status(
+    token: str,
+    collection_name: str = "",
+    job_id: int | None = None,
+    lang: str | None = None,
+) -> dict | None:
+    """Progress of the indexing of a collection (its newest job) or of one job.
+
+    ``None`` when the question cannot be answered - an engine without the
+    endpoint, a call which fails, a collection without indexing - so a page is
+    rendered without the progress panel.  The job keeps the fields of the
+    engine (``id``, ``percent``, ``finished``): the panel of the page and
+    ``app.js`` read those names.
+    """
+    if not collection_name and job_id is None:
+        return None
+    status, errors = call_engine(
+        sse_api_engine.indexing_status,
+        token,
+        collection_name,
+        job_id,
+        lang,
+        optional=True,
+    )
+    if errors:
+        # the panel must not break the page
+        logger.warning("Cannot fetch the indexing status: %s", errors)
+        return None
+    body = status.raw if status is not None else {}
+    job = body.get("job")
+    return {
+        "job": job if isinstance(job, dict) else None,
+        "documents": [
+            document for document in status.documents if isinstance(document, dict)
+        ],
+        "pending_documents": int(status.pending_documents or 0),
+    }
+
+
+def fetch_manage_collection_context(
+    token: str, collection_name: str = "", lang: str | None = None
+) -> dict:
     """All data required to render the collection management page."""
-    data = fetch_collection_rows(token)
+    data = fetch_collection_rows(token, lang)
     if "error" in data:
         return {"error": data["error"]}
     collections = data["collections"]
@@ -840,23 +886,19 @@ def fetch_manage_collection_context(token: str, collection_name: str = "") -> di
 
     # The progress is read before the documents: the badges of the rows and the
     # panel of the page then describe the same moment of the indexing.
-    indexing = fetch_indexing_status(token, selected_collection)
+    indexing = fetch_indexing_status(token, selected_collection, lang=lang)
 
     documents: list = []
-    docs_result = sse_api_engine.list_documents_from_collection(
-        token=token, collection_name=selected_collection, with_disabled=True
+    entries, _errors = call_engine(
+        sse_api_engine.list_documents, token, selected_collection, lang
     )
-    if docs_result.get("status"):
-        raw_docs = docs_result.get("body", {}).get("documents", []) or []
-        documents = [doc for doc in (document_row(d) for d in raw_docs) if doc]
+    documents = [doc for doc in (document_row(d) for d in entries or []) if doc]
 
     categories: list = []
-    categories_result = sse_api_engine.list_categories_from_collection(
-        token=token, collection_name=selected_collection
+    listed, _errors = call_engine(
+        sse_api_engine.list_categories, token, selected_collection, lang
     )
-    if categories_result.get("status"):
-        raw_cats = categories_result.get("body", {}).get("categories", []) or []
-        categories = sorted(c for c in raw_cats if c is not None and len(c))
+    categories = sorted(c for c in listed or [] if c is not None and len(c))
 
     return {
         "collections": collections,
@@ -954,16 +996,16 @@ def document_preview_pages(pieces) -> list:
     return rows
 
 
-def document_preview_body(result) -> tuple[list, str]:
-    """``(pages, whole text)`` of a ``GET api/document_content`` response.
+def document_preview_body(body) -> tuple[list, str]:
+    """``(pages, whole text)`` of the body of a ``GET api/document_content``
+    answer.
 
     The engine answers with the stitched ``content`` and the very same text
     page by page (``pages[]``); the pages win, so that the window can number
     them and the text reads identically in both.  The other shapes an engine
-    may answer with are still accepted: a text field of ``body``, the list of
-    its pages or of its text chunks, or a text as ``body`` itself.
+    may answer with are still accepted: a text field of the body, the list of
+    its pages or of its text chunks, or a text as the body itself.
     """
-    body = result.get("body") if isinstance(result, dict) else None
     if isinstance(body, str):
         return [], body
     if not isinstance(body, dict):
@@ -986,8 +1028,8 @@ def document_preview_body(result) -> tuple[list, str]:
     return [], ""
 
 
-def document_preview_window(result) -> dict:
-    """Page window of a ``GET api/document_content`` answer.
+def document_preview_window(body) -> dict:
+    """Page window of the body of a ``GET api/document_content`` answer.
 
     The engine reads a document in a window of pages and says what is left:
     ``total_pages`` how many pages the document has and ``truncated`` that the
@@ -995,7 +1037,6 @@ def document_preview_window(result) -> dict:
     starts).  The caller compares the window with the pages it was able to
     show, so a complete answer never warns about a missing rest.
     """
-    body = result.get("body") if isinstance(result, dict) else None
     if not isinstance(body, dict):
         return {"total_pages": 0, "partial": False}
     entry = body.get("document") if isinstance(body.get("document"), dict) else body
@@ -1011,7 +1052,7 @@ def document_preview_window(result) -> dict:
 
 
 def fetch_document_preview(
-    token: str, collection_name: str, document_name: str
+    token: str, collection_name: str, document_name: str, lang: str | None = None
 ) -> dict:
     """Whole text of one document of a collection (the preview of a row).
 
@@ -1019,20 +1060,21 @@ def fetch_document_preview(
     ``api/document_content``, and ``"empty"`` when it answered without any text,
     so the window explains what happened instead of showing a blank page.
     """
-    try:
-        result = sse_api_engine.document_content(
-            token=token,
-            collection_name=collection_name,
-            document_name=document_name,
-        )
-    except Exception as error:  # the preview must not break the window
-        logger.warning("Cannot fetch the content of %s: %s", document_name, error)
-        return {"error": "engine"}
-    if not isinstance(result, dict) or not result.get("status"):
-        logger.warning("The engine refused the content of %s", document_name)
+    preview, errors = call_engine(
+        sse_api_engine.document_content,
+        token,
+        collection_name,
+        document_name,
+        lang,
+        optional=True,
+    )
+    if errors:
+        # the preview must not break the window
+        logger.warning("Cannot fetch the content of %s: %s", document_name, errors)
         return {"error": "engine"}
 
-    pages, text = document_preview_body(result)
+    body = preview.raw
+    pages, text = document_preview_body(body)
     if not text.strip():
         return {
             "error": "empty",
@@ -1042,15 +1084,11 @@ def fetch_document_preview(
             "partial": False,
         }
 
-    body = result.get("body")
-    entry = body.get("document") if isinstance(body, dict) else None
-    entry = entry if isinstance(entry, dict) else (body or {})
-    relative_path = entry.get("relative_path")
-    window = document_preview_window(result)
+    window = document_preview_window(body)
     return {
         "pages": pages,
         "text": text,
-        "relative_path": relative_path if isinstance(relative_path, str) else "",
+        "relative_path": preview.relative_path,
         "total_pages": window["total_pages"],
         "partial": window["partial"],
     }
@@ -1063,16 +1101,21 @@ def preview_filename(document_name: str) -> str:
     return f"{stem or 'document'}.txt"
 
 
-def fetch_generative_models(token: str) -> list:
-    generative_models_result = sse_api_engine.list_generative_models(token=token)
-    if generative_models_result.get("status"):
-        return list(generative_models_result["body"].keys())
-    return []
+def fetch_generative_models(token: str, lang: str | None = None) -> list:
+    """The generative models the engine may answer with, by name."""
+    models, errors = call_engine(
+        sse_api_engine.list_generative_models, token, lang, optional=True
+    )
+    if errors or not isinstance(models, dict):
+        return []
+    return list(models.keys())
 
 
-def fetch_page_context(token: str, collection_names: list[str]) -> dict:
+def fetch_page_context(
+    token: str, collection_names: list[str], lang: str | None = None
+) -> dict:
     """Collections, models and filters required to render Search or Chat."""
-    data = fetch_collection_rows(token)
+    data = fetch_collection_rows(token, lang)
     if "error" in data:
         return {"error": data["error"]}
 
@@ -1080,7 +1123,7 @@ def fetch_page_context(token: str, collection_names: list[str]) -> dict:
     collections = data["collections"]
     primary = collection_names[0] if collection_names else ""
     selected = next((c for c in collections if c["name"] == primary), None)
-    generative_models = fetch_generative_models(token)
+    generative_models = fetch_generative_models(token, lang)
     context = {
         "collections": collections,
         "selected_collection_label": selected["display_name"] if selected else "",
@@ -1091,7 +1134,7 @@ def fetch_page_context(token: str, collection_names: list[str]) -> dict:
             collections, generative_models
         ),
     }
-    context.update(fetch_collection_filters(token, collection_names))
+    context.update(fetch_collection_filters(token, collection_names, lang))
     return context
 
 
@@ -1311,21 +1354,24 @@ def history_row(entry) -> dict | None:
     }
 
 
-def fetch_search_history(token: str, collection_name: str) -> list | None:
+def fetch_search_history(
+    token: str, collection_name: str, lang: str | None = None
+) -> list | None:
     """Searches of the user in the collection; ``None`` when unavailable."""
     if not collection_name:
         return []
-    try:
-        response = sse_api_engine.search_history(
-            token=token, collection_name=collection_name
-        )
-    except Exception:  # noqa: BLE001 - the history must not break the page
-        logger.exception("Cannot fetch the search history")
+    entries, errors = call_engine(
+        sse_api_engine.list_search_history,
+        token,
+        collection_name,
+        lang,
+        optional=True,
+    )
+    if errors:
+        # the history must not break the page
+        logger.warning("Cannot fetch the search history: %s", errors)
         return None
-    if not isinstance(response, dict) or response.get("status") is False:
-        return None
-    body = response.get("body") if isinstance(response.get("body"), dict) else {}
-    rows = [row for row in map(history_row, body.get("history") or []) if row]
+    rows = [row for row in map(history_row, (e.raw for e in entries or [])) if row]
     rows = [
         row for row in rows if row["collection_name"] in (None, "", collection_name)
     ]
@@ -1398,17 +1444,16 @@ def fetch_chat_history(
     token: str,
     collection_name: str | None = None,
     collection_names: list[str] | None = None,
+    lang: str | None = None,
 ) -> list | None:
     """Chats of the user; ``None`` when unavailable."""
-    try:
-        response = sse_api_engine.list_chats(token=token)
-    except Exception:  # noqa: BLE001
-        logger.exception("Cannot fetch chat history")
+    chats, errors = call_engine(
+        sse_api_engine.list_chats, token, lang, optional=True
+    )
+    if errors:
+        logger.warning("Cannot fetch the chat history: %s", errors)
         return None
-    if not isinstance(response, dict) or response.get("status") is False:
-        return None
-    body = response.get("body") if isinstance(response.get("body"), dict) else {}
-    raw_history = body.get("history") or body.get("chats") or []
+    raw_history = [chat.raw for chat in chats or []]
     rows = [row for row in map(chat_history_row, raw_history) if row]
     selected_names = [str(name) for name in (collection_names or []) if str(name)]
     if collection_name and not selected_names:
@@ -1422,15 +1467,16 @@ def fetch_chat_history(
     return rows[:HISTORY_LIMIT]
 
 
-def fetch_chat_by_id(token: str, chat_id: int) -> dict | None:
-    try:
-        response = sse_api_engine.list_chats(token=token)
-    except Exception:
+def fetch_chat_by_id(
+    token: str, chat_id: int, lang: str | None = None
+) -> dict | None:
+    """One chat of the user with its messages, for the chat page."""
+    chats, errors = call_engine(
+        sse_api_engine.list_chats, token, lang, optional=True
+    )
+    if errors:
         return None
-    if not isinstance(response, dict) or response.get("status") is False:
-        return None
-    body = response.get("body") if isinstance(response.get("body"), dict) else {}
-    raw_history = body.get("history") or body.get("chats") or []
+    raw_history = [chat.raw for chat in chats or []]
     for item in raw_history:
         if isinstance(item, dict) and (
             item.get("chat_id") == chat_id or item.get("id") == chat_id
@@ -1596,7 +1642,9 @@ def login_submit(
     username = (form.get("username") or "").strip()
     password = form.get("password") or ""
 
-    token = sse_api_engine.login(username=username, password=password)
+    token = sse_api_engine.login(
+        username=username, password=password, lang=translator(request).lang
+    )
     if token is None:
         return render_page(
             request,
@@ -1654,21 +1702,22 @@ def render_kb_page(
 ) -> HTMLResponse:
     """Documents / add content tab of the selected collection."""
     token = get_token(request)
+    lang = translator(request).lang
     context = fetch_manage_collection_context(
-        token, kb_collection_name(request, collection_name)
+        token, kb_collection_name(request, collection_name), lang
     )
     if "error" in context:
         return render_api_error(request, context["error"])
     if name == "upload_documents.html":
         # The indexing forms show what the collection splits its texts with;
         # a collection without a declaration uses the defaults of the engine
-        context["chunking_defaults"] = fetch_chunking_defaults(token)
+        context["chunking_defaults"] = fetch_chunking_defaults(token, lang)
     elif name == "manage_collection.html":
         active = context.get("active_coll_info")
         if active and active.get("is_owner", True):
             context.setdefault(
                 "organisation_users",
-                fetch_organisation_users(token, lang=translator(request).lang),
+                fetch_organisation_users(token, lang),
             )
         else:
             context.setdefault("organisation_users", [])
@@ -1700,21 +1749,26 @@ def models_info_by_name(models_info: list) -> dict:
 def render_collections_page(request: Request, **context) -> HTMLResponse:
     """List of the collections plus the form that creates a new one."""
     token = get_token(request)
-    embedders = sse_api_engine.embedders(token=token, with_info=True)
-    if not isinstance(embedders, dict) or "models" not in embedders:
-        return render_api_error(request, embedders)
-    rerankers = sse_api_engine.rerankers(token=token, with_info=True)
-    if not isinstance(rerankers, dict) or "models" not in rerankers:
-        return render_api_error(request, rerankers)
+    lang = translator(request).lang
+    embedders, errors = call_engine(
+        sse_api_engine.embedders, token, lang, with_info=True
+    )
+    if errors:
+        return render_api_error(request, errors)
+    rerankers, errors = call_engine(
+        sse_api_engine.rerankers, token, lang, with_info=True
+    )
+    if errors:
+        return render_api_error(request, errors)
 
-    data = fetch_collection_rows(token)
+    data = fetch_collection_rows(token, lang)
     if "error" in data:
         return render_api_error(request, data["error"])
 
     # The bar of the card: one status question per collection, so a running
     # job is visible from the list (the details stay on the documents page)
     for row in data["collections"]:
-        row["indexing"] = collection_indexing(token, row["name"])
+        row["indexing"] = collection_indexing(token, row["name"], lang)
 
     remembered = kb_collection_name(request)
     names = [row["name"] for row in data["collections"]]
@@ -1725,7 +1779,7 @@ def render_collections_page(request: Request, **context) -> HTMLResponse:
         embedder_info=models_info_by_name(embedders["models_info"]),
         rerankers=rerankers["models"],
         reranker_info=models_info_by_name(rerankers["models_info"]),
-        chunking_defaults=fetch_chunking_defaults(token),
+        chunking_defaults=fetch_chunking_defaults(token, lang),
         collections=data["collections"],
         selected_collection=remembered if remembered in names else "",
         **context,
@@ -1757,10 +1811,12 @@ def new_collection_submit(request: Request, form: FormData = Depends(parsed_form
     username = get_username(request)
     t = translator(request)
 
+    # The code name is what the person typed; the collection is created under
+    # "<username>_<code name>" cleaned into an identifier Milvus accepts, and
+    # app.js shows the same name while it is typed (core/naming.py).
+    code_name = str(form.get("collection_name") or "")
     collection_params = {
-        "collection_name": proper_collection_name(
-            form.get("collection_name", ""), username or ""
-        ),
+        "collection_name": collection_full_name(username or "", code_name),
         "collection_display_name": form.get("collection_display_name", ""),
         "embedder_index_type": form.get("embedder_index_type", "IVF_FLAT"),
         "collection_description": form.get("collection_description", "")
@@ -1814,11 +1870,11 @@ def new_collection_submit(request: Request, form: FormData = Depends(parsed_form
             )
         collection_params["chunking"] = submitted
 
-    result = sse_api_engine.new_collection(
-        token=token, collection_params=collection_params, lang=t.lang
+    created_collection, errors = call_engine(
+        sse_api_engine.create_collection, token, collection_params, t.lang
     )
-    if not result.get("status"):
-        problem = chunking_error(result)
+    if errors:
+        problem = chunking_error(errors)
         if problem is not None:
             return render_collections_page(
                 request,
@@ -1826,16 +1882,22 @@ def new_collection_submit(request: Request, form: FormData = Depends(parsed_form
                 chunking_error=problem,
                 form_values=form_values,
             )
-        return render_api_error(request, result)
+        return render_api_error(request, errors)
 
-    # The engine answers with the chunking the collection was created with
-    body = result.get("body") if isinstance(result.get("body"), dict) else {}
     created = dict(collection_params)
+    # The engine answers with the name it stored; an older one may name none
+    created["collection_name"] = (
+        str(created_collection.name or "").strip() or created["collection_name"]
+    )
+    created["name_cleaned"] = not is_clean_collection_name(code_name)
+    # ... and with the chunking the collection was created with
     created["chunking"] = parse_chunking(
-        body.get("chunking")
+        created_collection.chunking
     ) or collection_params.get("chunking")
-    if "strict_chunking" in body:
-        created["strict_chunking"] = bool(body.get("strict_chunking"))
+    if "strict_chunking" in created_collection.metadata_json:
+        created["strict_chunking"] = bool(
+            created_collection.metadata_json.get("strict_chunking")
+        )
 
     return render_collections_page(
         request, success=t("collections.created"), created=created
@@ -1855,11 +1917,11 @@ def delete_collection_submit(
     if not collection_name:
         return RedirectResponse(url="/collections", status_code=303)
 
-    result = sse_api_engine.delete_collection(
-        token=token, collection_name=collection_name
+    _deleted, errors = call_engine(
+        sse_api_engine.delete_collection, token, collection_name
     )
-    if not result.get("status"):
-        return render_api_error(request, result)
+    if errors:
+        return render_api_error(request, errors)
 
     if get_state(request).get(KB_COLLECTION) == collection_name:
         set_state(request, **{KB_COLLECTION: None})
@@ -1885,6 +1947,134 @@ def manage_collection_page(request: Request):
         request,
         "manage_collection.html",
         request.query_params.get("collection_name", ""),
+    )
+
+
+def collection_details_form(form: FormData) -> dict:
+    """The two editable texts of the details card of the manage page.
+
+    A field the form did not carry is ``None`` and the engine leaves that text
+    alone; a field it carried empty was sent empty, which for the description
+    clears it and for the display name is refused (a collection which has no
+    display name of its own is read under its technical name).
+    """
+
+    def text(key: str) -> str | None:
+        raw = form.get(key)
+        return None if raw is None else str(raw).strip()
+
+    return {
+        "display_name": text("collection_display_name"),
+        "description": text("collection_description"),
+    }
+
+
+@app.post("/collections/manage/details", include_in_schema=False)
+def manage_collection_details_submit(
+    request: Request, form: FormData = Depends(parsed_form)
+):
+    """Change what a collection is read under: its display name and its
+    description.
+
+    The technical name is not one of them - it is the name of the collection
+    in Milvus as well, so renaming it would mean recreating every vector - so
+    only the two texts of the card reach the engine (``POST
+    api/update_collection``). app.js sends the form as JSON and keeps the page
+    as it is; without JS the page comes back with a message and with the texts
+    as they were typed.
+    """
+    wants_json = "application/json" in request.headers.get("accept", "")
+    redirect = require_login(request)
+    if redirect is not None:
+        if wants_json:
+            return JSONResponse({"status": False, "login": True}, status_code=401)
+        return redirect
+
+    token = get_token(request)
+    t = translator(request)
+    collection_name = (form.get("collection_name") or "").strip()
+    if not collection_name:
+        if wants_json:
+            return JSONResponse(
+                {"status": False, "error": t("manage.details_error")},
+                status_code=400,
+            )
+        return RedirectResponse(url="/collections/manage", status_code=303)
+
+    details = collection_details_form(form)
+
+    def refused(message: str, status_code: int = 400):
+        """The reason, answered as JSON or with the page and the typed texts."""
+        if wants_json:
+            return JSONResponse(
+                {"status": False, "error": message}, status_code=status_code
+            )
+        return render_kb_page(
+            request,
+            "manage_collection.html",
+            collection_name,
+            error=message,
+            details_error=message,
+            details_draft=details,
+        )
+
+    # The ceilings of the engine, checked here so that a text which is too
+    # long is not sent only to be answered with "invalid parameters"
+    name = details["display_name"]
+    description = details["description"]
+    if name is not None:
+        if not name:
+            return refused(t("manage.details_name_required"))
+        if len(name) > constants.MAX_COLLECTION_DISPLAY_NAME_LENGTH:
+            return refused(
+                t(
+                    "manage.details_name_too_long",
+                    limit=constants.MAX_COLLECTION_DISPLAY_NAME_LENGTH,
+                )
+            )
+    if (
+        description is not None
+        and len(description) > constants.MAX_COLLECTION_DESCRIPTION_LENGTH
+    ):
+        return refused(
+            t(
+                "manage.details_description_too_long",
+                limit=constants.MAX_COLLECTION_DESCRIPTION_LENGTH,
+            )
+        )
+
+    updated, errors = call_engine(
+        sse_api_engine.update_collection,
+        token,
+        collection_name,
+        name,
+        description,
+        t.lang,
+    )
+    if errors:
+        message, status_code = collection_details_error(errors, t)
+        return refused(message, status_code)
+
+    message = t("manage.details_saved")
+    if wants_json:
+        return JSONResponse(
+            {
+                "status": True,
+                "message": message,
+                "collection_name": collection_name,
+                # What the engine stores, which is what the page shows from
+                # then on (an older engine may answer with nothing)
+                "display_name": str(
+                    (updated.display_name if updated else "") or name or ""
+                ).strip(),
+                "description": str(updated.description if updated else ""),
+            }
+        )
+    return render_kb_page(
+        request,
+        "manage_collection.html",
+        collection_name,
+        success=message,
     )
 
 
@@ -1967,17 +2157,17 @@ def manage_sharing_submit(request: Request, form: FormData = Depends(parsed_form
             sharing_draft=draft,
         )
 
-    result = sse_api_engine.set_collection_sharing(
-        token=token,
-        collection_name=collection_name,
-        scope=scope,
-        permission=permission,
-        usernames=usernames if scope == "users" else [],
-        lang=t.lang,
+    sharing, errors = call_engine(
+        sse_api_engine.set_collection_sharing,
+        token,
+        collection_name,
+        scope,
+        permission,
+        usernames if scope == "users" else [],
+        t.lang,
     )
-    ok = isinstance(result, dict) and bool(result.get("status"))
-    if not ok:
-        problem = sharing_error_info(result)
+    if errors:
+        problem = sharing_error_info(errors)
         if problem is not None:
             key_map = {
                 "no_users": "sharing.error_no_users",
@@ -2004,10 +2194,7 @@ def manage_sharing_submit(request: Request, form: FormData = Depends(parsed_form
             sharing_draft=draft,
         )
 
-    body = result.get("body") if isinstance(result.get("body"), dict) else {}
-    updated_sharing = collection_sharing(
-        {"is_owner": True, "sharing": body.get("sharing")}
-    )["sharing"]
+    updated_sharing = sharing_state(sharing)
     summary = _sharing_summary_message(t, updated_sharing)
     if wants_json:
         return JSONResponse(
@@ -2043,7 +2230,9 @@ def document_preview_page(request: Request):
     if not collection_name or not document_name:
         return RedirectResponse(url="/collections/manage", status_code=303)
 
-    preview = fetch_document_preview(token, collection_name, document_name)
+    preview = fetch_document_preview(
+        token, collection_name, document_name, translator(request).lang
+    )
     text = preview.get("text") or ""
 
     if request.query_params.get("download") == "1":
@@ -2119,15 +2308,16 @@ def manage_add_text_submit(request: Request, form: FormData = Depends(parsed_for
         }
     ]
 
-    result = sse_api_engine.add_and_index_texts(
-        token=token,
-        collection_name=collection_name,
-        texts=texts,
-        indexing_options=indexing_options,
-        lang=t.lang,
+    indexed, errors = call_engine(
+        sse_api_engine.index_documents,
+        token,
+        collection_name,
+        texts,
+        indexing_options,
+        t.lang,
     )
-    if not result.get("status"):
-        if is_read_only_error(result):
+    if errors:
+        if is_read_only_error(errors):
             return render_kb_page(
                 request,
                 "upload_documents.html",
@@ -2135,7 +2325,7 @@ def manage_add_text_submit(request: Request, form: FormData = Depends(parsed_for
                 add_method="text",
                 error=t("sharing.read_only_upload_error"),
             )
-        problem = chunking_error(result)
+        problem = chunking_error(errors)
         if problem is not None:
             # Back to the text form with the typed text and the refused
             # chunking marked (see indexing_options_feedback)
@@ -2154,9 +2344,9 @@ def manage_add_text_submit(request: Request, form: FormData = Depends(parsed_for
                     "page_content": page_content,
                 },
             )
-        return render_api_error(request, result)
+        return render_api_error(request, errors)
 
-    body = result.get("body") or {}
+    body = indexed.raw
     indexed_chunks = body.get("indexed_chunks", 1)
     # "async": true - the engine only queued the text, a worker indexes it
     queued = bool(body.get("async"))
@@ -2199,15 +2389,13 @@ def manage_delete_documents_submit(
             status_code=303,
         )
 
-    result = sse_api_engine.delete_documents(
-        token=token,
-        collection_name=collection_name,
-        document_names=doc_names,
+    answer, errors = call_engine(
+        sse_api_engine.delete_documents, token, collection_name, doc_names
     )
-    if not result.get("status"):
-        return render_api_error(request, result)
+    if errors:
+        return render_api_error(request, errors)
 
-    body = result.get("body") or {}
+    body = answer if isinstance(answer, dict) else {}
     deleted = body.get("deleted") or {}
     docs_count = deleted.get("documents", len(doc_names))
     texts_count = deleted.get("texts", 0)
@@ -2266,28 +2454,26 @@ def manage_visibility_submit(
             status_code=303,
         )
 
-    result = sse_api_engine.set_documents_use_in_search(
-        token=token,
-        collection_name=collection_name,
-        document_names=doc_names,
-        use_in_search=use_in_search,
+    changed_answer, errors = call_engine(
+        sse_api_engine.set_documents_use_in_search,
+        token,
+        collection_name,
+        doc_names,
+        use_in_search,
     )
-    ok = isinstance(result, dict) and bool(result.get("status"))
-    if not ok:
+    if errors:
         if wants_json:
             return JSONResponse(
                 {
                     "status": False,
                     "error": t("manage.visibility_error"),
-                    "errors": (
-                        result.get("errors", []) if isinstance(result, dict) else []
-                    ),
+                    "errors": errors,
                 },
                 status_code=502,
             )
-        return render_api_error(request, result)
+        return render_api_error(request, errors)
 
-    body = result.get("body") or {}
+    body = changed_answer if isinstance(changed_answer, dict) else {}
     not_found = [str(name) for name in body.get("not_found") or []]
     changed = [name for name in doc_names if name not in not_found]
     updated = body.get("updated_documents", len(changed))
@@ -2342,15 +2528,13 @@ def manage_delete_texts_submit(
             status_code=303,
         )
 
-    result = sse_api_engine.delete_texts(
-        token=token,
-        collection_name=collection_name,
-        chunk_ids=chunk_ids,
+    answer, errors = call_engine(
+        sse_api_engine.delete_texts, token, collection_name, chunk_ids
     )
-    if not result.get("status"):
-        return render_api_error(request, result)
+    if errors:
+        return render_api_error(request, errors)
 
-    body = result.get("body") or {}
+    body = answer if isinstance(answer, dict) else {}
     deleted = body.get("deleted") or {}
     texts_count = deleted.get("texts", len(chunk_ids))
     vectors_count = body.get("deleted_vectors", 0)
@@ -2456,25 +2640,26 @@ def upload_documents_submit(
     # Forward the original file. The engine alone validates the JSON mapping
     # against the parsed document filenames before storing anything.
     indexing_options = parse_indexing_options(form)
-    upload_response = sse_api_engine.upload_files(
-        token=token,
-        files_to_upload=uploaded_files,
-        collection_name=collection_name,
-        indexing_options=indexing_options,
-        lang=t.lang,
+    upload_result, errors = call_engine(
+        sse_api_engine.upload_files,
+        token,
+        uploaded_files,
+        collection_name,
+        indexing_options,
+        t.lang,
         file_metadata_file=metadata_file,
     )
-    if upload_response is None or upload_response.get("status") is False:
-        if is_read_only_error(upload_response):
+    if errors:
+        if is_read_only_error(errors):
             return page(
                 add_method="files",
                 error=t("sharing.read_only_upload_error"),
             )
         if metadata_file is not None and (
-            UPLOAD_REJECTED_CODES & engine_error_codes(upload_response)
+            UPLOAD_REJECTED_CODES & engine_error_codes(errors)
         ):
             return page(error=t("upload.metadata_error_rejected"))
-        problem = chunking_error(upload_response)
+        problem = chunking_error(errors)
         if problem is not None:
             return page(
                 add_method="files",
@@ -2485,11 +2670,7 @@ def upload_documents_submit(
             )
         return page(error=t("upload.error_upload"))
 
-    body = (
-        upload_response.get("body")
-        if isinstance(upload_response.get("body"), dict)
-        else {}
-    )
+    body = upload_result.raw if upload_result is not None else {}
     return page(
         # "async": true - the files are stored, a worker indexes them now
         success=t("upload.queued") if body.get("async") else t("upload.success"),
@@ -2547,10 +2728,10 @@ def search_page(request: Request):
         multi_collection_mode = "global_limit"
 
     token = get_token(request)
-    data = fetch_page_context(token, selected_collections)
+    t = translator(request)
+    data = fetch_page_context(token, selected_collections, t.lang)
     if "error" in data:
         return render_api_error(request, data["error"])
-    t = translator(request)
     selected_collection_labels = collection_labels(
         data.get("collections", []), selected_collections
     )
@@ -2566,7 +2747,7 @@ def search_page(request: Request):
         search_params=panel_search_params(
             params, selected_collections, data.get("collection_settings")
         ),
-        history=fetch_search_history(token, collection_name),
+        history=fetch_search_history(token, collection_name, t.lang),
         success=t("history.deleted") if delete_status == "success" else None,
         error=t("history.delete_failed") if delete_status == "error" else None,
         **data,
@@ -2766,7 +2947,7 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
     )
 
     def page(**kwargs):
-        data = fetch_page_context(token, collection_names)
+        data = fetch_page_context(token, collection_names, t.lang)
         if "error" in data:
             return render_api_error(request, data["error"])
         return render_page(
@@ -2782,7 +2963,7 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
             prompt=prompt,
             search_params=search_params,
             # Fetched after the search, so the new one is already listed
-            history=fetch_search_history(token, collection_name),
+            history=fetch_search_history(token, collection_name, t.lang),
             **{**data, **kwargs},
         )
 
@@ -2792,25 +2973,25 @@ def search_submit(request: Request, form: FormData = Depends(parsed_form)):
     if not question or not len(question.strip()):
         return page(error=t("search.error_empty_question"))
 
-    results = sse_api_engine.search_answer_with_options(
-        token=token,
-        collection_name=(
-            collection_names if len(collection_names) > 1 else collection_name
-        ),
-        question=question,
-        options=search_options,
-        multi_collection_mode=multi_collection_mode,
+    response, errors = call_engine(
+        sse_api_engine.search,
+        token,
+        collection_names,
+        question,
+        search_options,
+        multi_collection_mode,
+        t.lang,
     )
-    if results.get("status") is False:
-        return render_api_error(request, results)
+    if errors:
+        return render_api_error(request, errors)
 
-    if "body" not in results or "results" not in results["body"]:
+    if "results" not in response.raw:
         return page(error=t("search.error_no_results_section"))
 
-    if not len(results["body"]["results"]):
+    if not len(response.raw["results"]):
         return page(warning=t("search.warning_no_results"))
 
-    body = results["body"]
+    body = response.raw
     stats = []
     detailed = []
     try:
@@ -2908,22 +3089,23 @@ def search_generate(request: Request, form: FormData = Depends(parsed_form)):
     if job is None:
         return fragment(status_code=409, gen_error=t("search.answer_expired"))
 
-    result = sse_api_engine.generative_answer_from_results(
-        token=get_token(request),
-        query_response_id=job["query_response_id"],
-        query_prompt=job["prompt"],
-        query_options=job["answer_options"],
+    answer, errors = call_engine(
+        sse_api_engine.generate_answer,
+        get_token(request),
+        job["query_response_id"],
+        job["prompt"],
+        job["answer_options"],
+        t.lang,
     )
-    if not isinstance(result, dict) or not result.get("status"):
-        errors = result.get("errors", []) if isinstance(result, dict) else []
+    if errors:
         return fragment(
             status_code=502,
             gen_error=t("messages.error_processing"),
             errors=errors,
-            error_result=result,
+            error_result={"status": False, "errors": errors},
         )
 
-    qa_gen_results = result.get("body") or {}
+    qa_gen_results = answer.raw
     set_state(request, **{LAST_QUERY_RESPONSE_ID: qa_gen_results.get("response_id")})
     built_answer = build_cited_answer(
         qa_gen_results.get("answer") or "",
@@ -2953,12 +3135,14 @@ def rate_submit(request: Request, form: FormData = Depends(parsed_form)):
     rate_value = int(form.get("rate_value") or 0)
     rate_comment = form.get("rate_comment") or ""
 
-    sse_api_engine.set_rating_for_generative_answer(
-        token=get_token(request),
-        answer_response_id=last_response_id,
-        rate_value=rate_value,
-        rate_value_max=constants.MAX_VAL_RATING_GENERATIVE_ANSWER,
-        rate_comment=rate_comment,
+    call_engine(
+        sse_api_engine.rate_answer,
+        get_token(request),
+        last_response_id,
+        rate_value,
+        constants.MAX_VAL_RATING_GENERATIVE_ANSWER,
+        rate_comment,
+        translator(request).lang,
     )
     logger.info("Starring with %s for response %s", rate_value, last_response_id)
     set_state(request, **{LAST_QUERY_RESPONSE_ID: None})
@@ -2978,7 +3162,9 @@ def search_history_panel(
         return JSONResponse(
             {"status": False, "error": "unauthorized"}, status_code=401
         )
-    history = fetch_search_history(get_token(request), collection_name)
+    history = fetch_search_history(
+        get_token(request), collection_name, translator(request).lang
+    )
     html = templates.env.get_template("partials/search_history.html").render(
         t=translator(request),
         history=history,
@@ -3000,21 +3186,31 @@ async def delete_search_history(request: Request, query_response_id: int):
 
     form = await request.form()
     collection_name = str(form.get("collection_name") or "")
-    try:
-        response = sse_api_engine.delete_search_history(
-            token=get_token(request), query_response_id=query_response_id
+    _deleted, errors = call_engine(
+        sse_api_engine.delete_search_history,
+        get_token(request),
+        query_response_id,
+        optional=True,
+    )
+    if errors:
+        logger.warning(
+            "Cannot delete the search history %s: %s", query_response_id, errors
         )
-    except Exception:  # noqa: BLE001 - keep API failures within the search flow
-        logger.exception("Cannot delete search history entry %s", query_response_id)
-        response = None
-
-    deleted = isinstance(response, dict) and response.get("status") is True
+    deleted = not errors
     if deleted:
         set_state(request, **{LAST_QUERY_RESPONSE_ID: None})
     query = {"history_delete": "success" if deleted else "error"}
     if collection_name:
         query["collection_name"] = collection_name
     return RedirectResponse(url="/search?" + urlencode(query), status_code=303)
+
+
+# A stored search the engine no longer serves - it was deleted, or it belongs
+# to another user - is a page of the history which is not there: a 404, while
+# a call which never reached the engine is answered as a failure.
+HISTORY_NOT_FOUND_CODES = frozenset(
+    {"RESPONSE_ACCESS_DENIED", "000004_DATA", "NOT_FOUND"}
+)
 
 
 @app.get("/search/history/{query_response_id}", include_in_schema=False)
@@ -3026,13 +3222,15 @@ def search_history_entry(request: Request, query_response_id: int):
 
     token = get_token(request)
     t = translator(request)
-    response = sse_api_engine.get_search_history(
-        token=token, query_response_id=query_response_id
+    history, errors = call_engine(
+        sse_api_engine.get_search_history, token, query_response_id, t.lang
     )
-    if not isinstance(response, dict) or response.get("status") is False:
-        status_code = 404 if isinstance(response, dict) else 502
-        return render_api_error(request, response, status_code=status_code)
-    entry = response.get("body") if isinstance(response.get("body"), dict) else {}
+    if errors:
+        status_code = (
+            404 if engine_error_codes(errors) & HISTORY_NOT_FOUND_CODES else 502
+        )
+        return render_api_error(request, errors, status_code=status_code)
+    entry = history.raw
 
     collection_name = entry.get("collection_name") or ""
     stats_raw, detailed_raw = _history_results(entry)
@@ -3063,7 +3261,7 @@ def search_history_entry(request: Request, query_response_id: int):
 
     params = get_search_params(request)
     selection = [collection_name] if collection_name else []
-    data = fetch_page_context(token, selection)
+    data = fetch_page_context(token, selection, t.lang)
     if "error" in data:
         return render_api_error(request, data["error"])
     return render_page(
@@ -3077,7 +3275,7 @@ def search_history_entry(request: Request, query_response_id: int):
             selection,
             data.get("collection_settings"),
         ),
-        history=fetch_search_history(token, collection_name),
+        history=fetch_search_history(token, collection_name, t.lang),
         history_current=query_response_id,
         history_view=True,
         error=error,
@@ -3117,7 +3315,11 @@ def chat_page(request: Request):
     active_chat_id = as_int(active_chat_id_raw)
     active_chat_title = None
     active_chat_messages = []
-    chat_obj = fetch_chat_by_id(token, active_chat_id) if active_chat_id else None
+    chat_obj = (
+        fetch_chat_by_id(token, active_chat_id, get_language(request))
+        if active_chat_id
+        else None
+    )
 
     if explicit_colls:
         selected_collections = explicit_colls
@@ -3145,7 +3347,7 @@ def chat_page(request: Request):
     if multi_collection_mode not in MULTI_COLLECTION_MODES:
         multi_collection_mode = "global_limit"
 
-    data = fetch_page_context(token, selected_collections)
+    data = fetch_page_context(token, selected_collections, get_language(request))
     if "error" in data:
         return render_api_error(request, data["error"])
     selected_collection_labels = collection_labels(
@@ -3159,7 +3361,10 @@ def chat_page(request: Request):
         )
 
     chat_history = fetch_chat_history(
-        token, collection_name, collection_names=selected_collections
+        token,
+        collection_name,
+        collection_names=selected_collections,
+        lang=get_language(request),
     )
 
     sample_questions = [
@@ -3223,7 +3428,10 @@ def chat_history_panel(
         else:
             collection_label = collection_name
     history = fetch_chat_history(
-        token, collection_name, collection_names=collection_names
+        token,
+        collection_name,
+        collection_names=collection_names,
+        lang=get_language(request),
     )
     t = translator(request)
     return templates.TemplateResponse(
@@ -3251,7 +3459,7 @@ def chat_messages_json(request: Request, chat_id: int):
         )
 
     token = get_token(request)
-    chat_obj = fetch_chat_by_id(token, chat_id)
+    chat_obj = fetch_chat_by_id(token, chat_id, get_language(request))
     if not chat_obj:
         return JSONResponse({"status": False, "error": "not_found"}, status_code=404)
 
@@ -3347,7 +3555,7 @@ async def chat_ask(request: Request):
 
     # Ensure a valid generative_model is set if none was selected
     if not answer_options.get("generative_model"):
-        models = fetch_generative_models(token)
+        models = fetch_generative_models(token, get_language(request))
         if models:
             answer_options["generative_model"] = models[0]
 
@@ -3383,7 +3591,7 @@ async def chat_ask(request: Request):
         system_prompt = citation_instruction
 
     if not collection_name:
-        data = fetch_collection_rows(token)
+        data = fetch_collection_rows(token, get_language(request))
         colls = data.get("collections", [])
         if colls:
             collection_name = colls[0]["name"]
@@ -3393,7 +3601,7 @@ async def chat_ask(request: Request):
 
     chat_id = active_chat_id
     if chat_id:
-        chat_obj = fetch_chat_by_id(token, chat_id)
+        chat_obj = fetch_chat_by_id(token, chat_id, get_language(request))
         if chat_obj:
             saved_names = clean_collection_names(
                 chat_obj.get("collection_names"), ""
@@ -3404,73 +3612,42 @@ async def chat_ask(request: Request):
                 chat_id = None
 
     if not chat_id:
-        try:
-            new_chat_res = sse_api_engine.new_chat(
-                token=token,
-                collection_name=collection_name,
-                collection_names=collection_names,
-                multi_collection_mode=multi_collection_mode if is_multi else None,
-                options=answer_options,
-                search_options=search_options,
-                lang=get_language(request),
-            )
-        except Exception as exc:
-            logger.exception("Failed to create new chat")
-            return JSONResponse(
-                {"status": False, "error": str(exc)}, status_code=502
-            )
-
-        if not isinstance(new_chat_res, dict) or new_chat_res.get("status") is False:
-            errors = (
-                new_chat_res.get("errors", [])
-                if isinstance(new_chat_res, dict)
-                else []
-            )
-            err_msg = (
-                errors[0].get("message")
-                if errors and isinstance(errors[0], dict)
-                else "Failed to start chat"
-            )
+        opened, errors = call_engine(
+            sse_api_engine.new_chat,
+            token,
+            collection_name,
+            collection_names,
+            multi_collection_mode if is_multi else None,
+            answer_options,
+            search_options,
+            get_language(request),
+        )
+        if errors:
+            err_msg = engine_error_text(errors, "Failed to start chat")
             return JSONResponse({"status": False, "error": err_msg}, status_code=502)
 
-        body = (
-            new_chat_res.get("body")
-            if isinstance(new_chat_res.get("body"), dict)
-            else {}
-        )
-        chat_id = (
-            body.get("chat", {}).get("id") or body.get("chat_id") or body.get("id")
-        )
+        chat_id = opened.id
         if not chat_id:
             chat_id = 1
 
-    try:
-        msg_res = sse_api_engine.add_user_message(
-            token=token,
-            chat_id=int(chat_id),
-            user_message=question,
-            options=answer_options,
-            search_options=search_options,
-            system_prompt=system_prompt,
-            collection_name=collection_name if collection_name else None,
-            collection_names=collection_names,
-            multi_collection_mode=multi_collection_mode if is_multi else None,
-            lang=get_language(request),
-        )
-    except Exception as exc:
-        logger.exception("Failed to send user message to chat")
-        return JSONResponse({"status": False, "error": str(exc)}, status_code=502)
-
-    if not isinstance(msg_res, dict) or msg_res.get("status") is False:
-        errors = msg_res.get("errors", []) if isinstance(msg_res, dict) else []
-        err_msg = (
-            errors[0].get("message")
-            if errors and isinstance(errors[0], dict)
-            else "Failed to get answer"
-        )
+    reply, errors = call_engine(
+        sse_api_engine.send_chat_message,
+        token,
+        int(chat_id),
+        question,
+        answer_options,
+        search_options,
+        system_prompt,
+        collection_name if collection_name else None,
+        collection_names,
+        multi_collection_mode if is_multi else None,
+        get_language(request),
+    )
+    if errors:
+        err_msg = engine_error_text(errors, "Failed to get answer")
         return JSONResponse({"status": False, "error": err_msg}, status_code=502)
 
-    msg_body = msg_res.get("body") if isinstance(msg_res.get("body"), dict) else {}
+    msg_body = reply.raw
     fragments, answer_id, rag_ran = extract_results(msg_body)
     assistant_text = str(
         msg_body.get("generated_assistant_message")
@@ -3525,26 +3702,18 @@ async def chat_delete(request: Request):
             {"status": False, "error": "missing_chat_id"}, status_code=400
         )
 
-    try:
-        del_res = sse_api_engine.delete_chat(
-            token=token, chat_id=chat_id, lang=get_language(request)
-        )
-    except Exception as exc:
-        logger.exception("Failed to delete chat")
-        return JSONResponse({"status": False, "error": str(exc)}, status_code=502)
-
-    if not isinstance(del_res, dict) or del_res.get("status") is False:
-        errors = del_res.get("errors", []) if isinstance(del_res, dict) else []
-        err_msg = (
-            errors[0].get("message") or errors[0].get("msg")
-            if errors and isinstance(errors[0], dict)
-            else "Failed to delete chat"
-        )
+    del_res, errors = call_engine(
+        sse_api_engine.delete_chat, token, chat_id, get_language(request)
+    )
+    if errors:
         return JSONResponse(
-            {"status": False, "error": err_msg, "result": del_res},
+            {
+                "status": False,
+                "error": engine_error_text(errors, "Failed to delete chat"),
+                "errors": errors,
+            },
             status_code=502,
         )
-
     return JSONResponse({"status": True, "chat_id": chat_id, "result": del_res})
 
 
@@ -3580,19 +3749,25 @@ async def chat_rate(request: Request):
             {"status": False, "error": "invalid_parameters"}, status_code=400
         )
 
-    try:
-        res = sse_api_engine.set_rating_for_generative_answer(
-            token=token,
-            answer_response_id=answer_id,
-            rate_value=rate_value,
-            rate_value_max=rate_value_max,
-            rate_comment=rate_comment,
+    _rated, errors = call_engine(
+        sse_api_engine.rate_answer,
+        token,
+        answer_id,
+        rate_value,
+        rate_value_max,
+        rate_comment,
+        get_language(request),
+    )
+    if errors:
+        return JSONResponse(
+            {
+                "status": False,
+                "error": engine_error_text(errors, "Failed to rate the answer"),
+                "errors": errors,
+            },
+            status_code=502,
         )
-    except Exception as exc:
-        logger.exception("Failed to rate answer")
-        return JSONResponse({"status": False, "error": str(exc)}, status_code=502)
-
-    return JSONResponse({"status": True, "result": res})
+    return JSONResponse({"status": True, "answer_id": answer_id})
 
 
 # --- JSON endpoints (used by the page JS) ----------------------------------- #
@@ -3605,13 +3780,14 @@ def api_options(request: Request, collection_name: str = ""):
     names = clean_collection_names(
         request.query_params.getlist("collection_names"), collection_name
     )
-    filters = fetch_collection_filters(get_token(request), names)
+    filters = fetch_collection_filters(
+        get_token(request), names, get_language(request)
+    )
     return JSONResponse({"status": True, "body": filters})
 
 
-def engine_error_codes(result) -> set[str]:
+def engine_error_codes(errors) -> set[str]:
     """The ``error_code`` of every error of an answer of the engine."""
-    errors = result.get("errors") if isinstance(result, dict) else None
     return {
         str(error.get("error_code") or error.get("code") or "").strip()
         for error in (errors if isinstance(errors, list) else [])
@@ -3619,28 +3795,22 @@ def engine_error_codes(result) -> set[str]:
     } - {""}
 
 
-def engine_error_text(result, fallback: str) -> str:
+def engine_error_text(errors, fallback: str) -> str:
     """The messages of an error answer of the engine, in one line.
 
-    The engine answers ``{"errors": [{"error_code": ..., "message": ...}]}``;
-    ``code`` / ``msg`` are accepted too.
+    The engine reports ``[{"error_code": ..., "message": ...}]``; ``code`` /
+    ``msg`` are accepted too.
     """
     texts = []
-    if isinstance(result, dict):
-        errors = result.get("errors")
-        for error in errors if isinstance(errors, list) else []:
-            if isinstance(error, dict):
-                message = str(error.get("message") or error.get("msg") or "").strip()
-                code = str(
-                    error.get("error_code") or error.get("code") or ""
-                ).strip()
-                text = f"{message} ({code})" if message and code else message or code
-            else:
-                text = str(error).strip()
-            if text:
-                texts.append(text)
-        if not texts and result.get("detail"):
-            texts.append(str(result["detail"]).strip())
+    for error in errors if isinstance(errors, list) else []:
+        if isinstance(error, dict):
+            message = str(error.get("message") or error.get("msg") or "").strip()
+            code = str(error.get("error_code") or error.get("code") or "").strip()
+            text = f"{message} ({code})" if message and code else message or code
+        else:
+            text = str(error).strip()
+        if text:
+            texts.append(text)
     return "; ".join(dict.fromkeys(texts)) or fallback
 
 
@@ -3678,7 +3848,7 @@ def collection_settings_submit(
             status_code=400,
         )
 
-    listed = fetch_collection_rows(token)
+    listed = fetch_collection_rows(token, t.lang)
     if "error" in listed:
         return JSONResponse(
             {
@@ -3729,24 +3899,20 @@ def collection_settings_submit(
         search, generation, _ = collection_settings.profile_from_form(
             form, include_scope, saved_generation=row.get("generation_profile")
         )
-        try:
-            result = sse_api_engine.set_collection_options(
-                token=token,
-                collection_name=name,
-                search_options=search,
-                generation_options=generation,
-            )
-        except (
-            Exception
-        ) as exc:  # noqa: BLE001 - e.g. an engine without the endpoint
-            logger.exception("Cannot save the settings of the collection %s", name)
-            result = {"status": False, "errors": [{"msg": str(exc)}]}
-        if isinstance(result, dict) and result.get("status"):
+        _saved_collection, errors = call_engine(
+            sse_api_engine.set_collection_options,
+            token,
+            name,
+            search,
+            generation,
+            t.lang,
+        )
+        if not errors:
             saved.append(name)
         else:
             # The collection is on the list of the user, so "not found" means
             # it belongs to someone else (e.g. to the organisation)
-            not_owned = bool(engine_error_codes(result) & COLLECTION_NOT_OWNED_CODES)
+            not_owned = bool(engine_error_codes(errors) & COLLECTION_NOT_OWNED_CODES)
             failed.append(
                 {
                     "name": name,
@@ -3754,7 +3920,7 @@ def collection_settings_submit(
                     "error": (
                         t("params.settings_error_not_owner")
                         if not_owned
-                        else engine_error_text(result, t("params.settings_failed"))
+                        else engine_error_text(errors, t("params.settings_failed"))
                     ),
                 }
             )
@@ -3768,10 +3934,10 @@ def collection_settings_submit(
             overrides={"collection_names": names, "collection_name": names[0]},
         )
         # Read the collections back: the new panel of every saved collection
-        refreshed = fetch_collection_rows(token)
+        refreshed = fetch_collection_rows(token, t.lang)
         data = (
             collection_settings.settings_data(
-                refreshed["collections"], fetch_generative_models(token)
+                refreshed["collections"], fetch_generative_models(token, t.lang)
             )
             if "error" not in refreshed
             else None
@@ -3831,6 +3997,7 @@ def indexing_status_json(
         get_token(request),
         str(collection_name or "").strip(),
         as_int(job_id),
+        get_language(request),
     )
     if status is None:
         return JSONResponse(

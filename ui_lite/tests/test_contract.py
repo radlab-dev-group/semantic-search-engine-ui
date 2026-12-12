@@ -1,12 +1,12 @@
 """Contract tests: every frontend route calls the right backend endpoint with the right fields."""
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
 from tests.conftest import calls
 from tests.mock_backend import server as mock
+from tests.sse_transport import ASGIBridge, OfflineTransport
 
 REQUIRED = {
     "generative_model",
@@ -121,9 +121,9 @@ def test_first_question_creates_chat_and_sends_required_options(logged, backend_
     data = r.json()
     new = calls(backend_log, "new_chat")[0]["json"]
     add = calls(backend_log, "add_user_message")[0]["json"]
-    assert new["collection_name"] == "regulacje_ai" and REQUIRED <= set(
-        new["options"]
-    )
+    # the scope of a chat goes as a list of names, even when it is one
+    assert new["collection_names"] == ["regulacje_ai"]
+    assert REQUIRED <= set(new["options"])
     assert (
         add["chat_id"] == data["chat_id"]
         and add["user_message"] == "What obligations?"
@@ -218,7 +218,7 @@ def test_resume_after_new_session_has_no_sources_with_legacy_backend(
     # the previous frontend session's cached answers.
     monkeypatch.setattr(mock, "LEGACY_HISTORY", True)
     with TestClient(
-        create_app(settings, transport=httpx.ASGITransport(app=mock.app))
+        create_app(settings, transport=ASGIBridge(mock.app, settings))
     ) as c1:
         c1.post("/login", data={"username": "a", "password": "demo"})
         chat_id = c1.post(
@@ -226,7 +226,7 @@ def test_resume_after_new_session_has_no_sources_with_legacy_backend(
             json={"question": "What obligations?", "collection": "regulacje_ai"},
         ).json()["chat_id"]
     with TestClient(
-        create_app(settings, transport=httpx.ASGITransport(app=mock.app))
+        create_app(settings, transport=ASGIBridge(mock.app, settings))
     ) as c2:
         c2.post("/login", data={"username": "a", "password": "demo"})
         detail = c2.get(f"/ui-api/chats/{chat_id}").json()
@@ -284,14 +284,30 @@ def test_missing_document_maps_to_backend_error(logged):
 
 
 def test_backend_down_gives_503(settings):
-    def down(request):
-        raise httpx.ConnectError("down")
-
-    app = create_app(settings, transport=httpx.MockTransport(down))
+    app = create_app(settings, transport=OfflineTransport(settings.api_host))
     with TestClient(app) as c:
         r = c.post("/login", data={"username": "a", "password": "demo"})
         assert r.status_code == 503 and "notice-error" in r.text
         assert c.get("/ui-api/health").status_code == 503
+
+
+def test_a_login_leaves_no_client_in_the_cache(settings):
+    # A login builds a client of its own and closes it after the call, so the
+    # cache of the interface must not keep it: the next anonymous call would
+    # then be given a session which was already closed.  The probe is a call
+    # of its own, on a client the interface keeps.
+    app = create_app(settings, transport=ASGIBridge(mock.app, settings))
+    with TestClient(app) as c:
+        api = app.state.api
+        assert api._clients == {}
+        r = c.post(
+            "/login",
+            data={"username": "anna", "password": "demo"},
+            follow_redirects=False,
+        )
+        assert r.status_code == 303 and api._clients == {}
+        assert c.get("/ui-api/health").status_code == 200
+        assert len(api._clients) == 1
 
 
 def test_language_switch_changes_lang_param(logged, backend_log):
@@ -320,10 +336,7 @@ def test_multi_collection_chat_and_followup_pass_full_scope_and_mode(
         event = calls(backend_log, endpoint)[0]
         payload = event["json"]
         assert event["auth"] == "Token mock-token"
-        assert payload["collection_name"] == AI and payload["collection_names"] == [
-            AI,
-            HR,
-        ]
+        assert payload["collection_names"] == [AI, HR]
         assert payload["multi_collection_mode"] == "per_collection"
         assert payload["search_options"]["collection_search_options"] == {
             AI: {"documents": [mock.PRZ]},
@@ -390,7 +403,8 @@ def test_empty_document_group_is_skipped_and_history_restores_original_scope(
     chat = response.json()
     assert calls(backend_log, "new_chat")[0]["json"]["collection_names"] == [AI, HR]
     add = calls(backend_log, "add_user_message")[0]["json"]
-    assert add["collection_name"] == HR and "collection_names" not in add
+    # the group of `AI` was skipped for this question, so the turn runs in HR
+    assert add["collection_names"] == [HR]
     assert add["search_options"]["collection_search_options"] == {
         HR: {"documents": [mock.PRZ]}
     }
@@ -423,7 +437,7 @@ def test_fresh_frontend_session_recovers_multi_scope_sources_and_filters(
         },
     ).json()
     with TestClient(
-        create_app(settings, transport=httpx.ASGITransport(app=mock.app))
+        create_app(settings, transport=ASGIBridge(mock.app, settings))
     ) as fresh:
         fresh.post("/login", data={"username": "anna", "password": "demo"})
         detail = fresh.get(f"/ui-api/chats/{chat['chat_id']}").json()
@@ -446,9 +460,9 @@ def test_fresh_frontend_session_recovers_multi_scope_sources_and_filters(
         )
         assert r.status_code == 200 and not r.json()["answer"]["no_sources"]
     assert len(calls(backend_log, "new_chat")) == 1
-    assert (
-        calls(backend_log, "add_user_message")[-1]["json"]["collection_name"] == HR
-    )
+    assert calls(backend_log, "add_user_message")[-1]["json"][
+        "collection_names"
+    ] == [HR]
 
 
 @pytest.mark.parametrize(
@@ -502,7 +516,7 @@ def test_single_document_filter_can_be_cleared_in_follow_up(logged, backend_log)
     )
     assert r.status_code == 200
     payload = calls(backend_log, "add_user_message")[-1]["json"]
-    assert payload["collection_name"] == AI and "collection_names" not in payload
+    assert payload["collection_names"] == [AI]
     assert payload["search_options"]["documents"] == []
     assert mock.RAD in {g["name"] for g in r.json()["answer"]["groups"]}
 
@@ -557,7 +571,7 @@ def test_skipping_one_group_keeps_default_filter_of_untouched_group(
     )
     assert r.status_code == 200
     sent = calls(backend_log, "add_user_message")[0]["json"]
-    assert sent["collection_name"] == HR
+    assert sent["collection_names"] == [HR]
     assert sent["search_options"]["collection_search_options"] == {
         HR: {"documents": [mock.PRZ]}
     }

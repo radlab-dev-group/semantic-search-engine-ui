@@ -8,3 +8,8 @@ itsdangerous>=2.2.0
 markdown-it-py>=3.0.0
 mdit-py-plugins>=0.4.0
 linkify-it-py>=2.0.0
+# The client of the engine's REST API - the library which lives next to the
+# engine (../semantic-search-engine/sse_lib).  0.1.5 (the endpoint table) is
+# not on PyPI yet, so install it from the sibling checkout:
+#   pip install ../semantic-search-engine/sse_lib
+sse-lib>=0.1.5

@@ -13,6 +13,11 @@ from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
+# The rule of the engine (sse_api/data/core/naming.py): a collection is named
+# in Milvus with an identifier, so POST new_collection cleans what it was
+# given and answers with the name it stored.
+from core.naming import clean_collection_name
+
 VALID_CREDENTIALS = {"user": "pass"}
 
 MOCK_CHATS = {
@@ -660,6 +665,70 @@ def _save_collection_options(body):
             "collection_name": name,
             "default_search_options": listed.get("default_search_options"),
             "default_generation_options": listed.get("default_generation_options"),
+        }
+    )
+
+
+# The ceilings an edit of the details of a collection may carry
+# (MAX_COLLECTION_DISPLAY_NAME_LENGTH / MAX_COLLECTION_DESCRIPTION_LENGTH of
+# the engine). The technical name of a collection is not among them: it is the
+# name of the collection in Milvus as well and does not change after the
+# collection is created.
+MAX_COLLECTION_DISPLAY_NAME_LENGTH = 200
+MAX_COLLECTION_DESCRIPTION_LENGTH = 4000
+
+
+def _update_collection(body):
+    """POST update_collection: the display name and the description.
+
+    The engine looks the collection up by its owner, so a collection which is
+    merely shared with the caller comes back as not found; a text is changed
+    only when it was sent, and an empty description clears it.
+    """
+    name = body.get("collection_name")
+    collection = next((c for c in COLLECTIONS if c["name"] == name), None)
+    invalid = {
+        "status": False,
+        "errors": [{"error_code": "e__data_502", "message": "Invalid parameters!"}],
+    }
+    if collection is None or collection.get("is_owner", True) is False:
+        return {
+            "status": False,
+            "errors": [
+                {
+                    "error_code": "000002___chat",
+                    "message": "Given collection does not exist!",
+                }
+            ],
+        }
+
+    display_name = body.get("collection_display_name")
+    description = body.get("collection_description")
+    if display_name is None and description is None:
+        return invalid
+    if display_name is not None:
+        display_name = str(display_name).strip()
+        # A collection without a display name is read under its technical one,
+        # but an edit may not empty the field which holds it
+        if (
+            not display_name
+            or len(display_name) > MAX_COLLECTION_DISPLAY_NAME_LENGTH
+        ):
+            return invalid
+    if description is not None:
+        description = str(description).strip()
+        if len(description) > MAX_COLLECTION_DESCRIPTION_LENGTH:
+            return invalid
+
+    if display_name is not None:
+        collection["display_name"] = display_name
+    if description is not None:
+        collection["description"] = description
+    return _ok(
+        {
+            "collection_name": name,
+            "display_name": collection.get("display_name") or "",
+            "description": collection.get("description") or "",
         }
     )
 
@@ -1347,18 +1416,32 @@ class MockHandler(BaseHTTPRequestHandler):
                 _ok(
                     {
                         "collection_id": 7,
+                        "collection_name": clean_collection_name(
+                            body.get("collection_name")
+                        ),
                         "chunking": chunking,
                         "strict_chunking": strict,
                     }
                 )
             )
         if ep == "delete_search_history":
-            query_response_id = str(body.get("query_response_id"))
+            # the engine reads the list of identifiers (sse_lib sends it), the
+            # singular fields are its aliases
+            wanted = {
+                str(value)
+                for key in ("query_response_ids[]", "query_response_id")
+                for value in (
+                    body.get(key)
+                    if isinstance(body.get(key), list)
+                    else [body.get(key)]
+                )
+                if value is not None
+            }
             before = len(SEARCH_HISTORY)
             SEARCH_HISTORY[:] = [
                 entry
                 for entry in SEARCH_HISTORY
-                if str(entry.get("query_response_id")) != query_response_id
+                if str(entry.get("query_response_id")) not in wanted
             ]
             if len(SEARCH_HISTORY) == before:
                 return self._send(
@@ -1445,7 +1528,12 @@ class MockHandler(BaseHTTPRequestHandler):
                     limit = max(1, int(options.get("max_results") or 3))
                 except (TypeError, ValueError):
                     limit = 3
-                mode = options.get("multi_collection_mode", "global_limit")
+                # the mode is a field of the request; the options carry it too
+                mode = (
+                    body.get("multi_collection_mode")
+                    or options.get("multi_collection_mode")
+                    or "global_limit"
+                )
                 MULTI_COLLECTION_CONTEXT.update(
                     {"collections": names, "mode": mode, "limit": limit}
                 )
@@ -1511,6 +1599,8 @@ class MockHandler(BaseHTTPRequestHandler):
             return self._send(_save_collection_options(body))
         if ep == "set_collection_sharing":
             return self._send(_save_collection_sharing(body))
+        if ep == "update_collection":
+            return self._send(_update_collection(body))
         if ep == "set_documents_use_in_search":
             names = body.get("documents[]") or []
             found = [name for name in names if name in DOCUMENTS_IN_SEARCH]

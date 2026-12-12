@@ -213,7 +213,13 @@
       <p class="section-title">{{ t('collections.details') }}</p>
       <dl class="kv">
         <dt>{{ t('collections.field_name') }}</dt>
-        <dd class="mono">{{ created.collection_name }}</dd>
+        <dd class="mono">
+          {{ created.collection_name }}
+          {% if created.name_cleaned %}
+            {#- The typed code name is not an identifier Milvus accepts -#}
+            <p class="muted field-hint">{{ t('collections.code_name_cleaned') }}</p>
+          {% endif %}
+        </dd>
         <dt>{{ t('collections.field_display_name') }}</dt>
         <dd>{{ created.collection_display_name }}</dd>
         <dt>{{ t('collections.field_index_type') }}</dt>
@@ -261,8 +267,14 @@
         <div class="card card--subtle">
           <p class="section-title">{{ t('collections.identity') }}</p>
           <label for="collection_name">{{ t('collections.code_name') }}</label>
-          <input type="text" id="collection_name" name="collection_name" value="{{ fv.collection_name or '' }}" placeholder="{{ t('collections.code_name_placeholder') }}" required>
+          <input type="text" id="collection_name" name="collection_name" value="{{ fv.collection_name or '' }}" placeholder="{{ t('collections.code_name_placeholder') }}" required
+                 data-collection-code-name data-username="{{ username or '' }}">
           <p class="muted">{{ t('collections.code_name_hint_html') }}</p>
+          {#- The name the collection will be created under, kept in step with
+              the field by app.js (initCollectionNamePreview, the same rule as
+              core/naming.py); hidden until there is something to show -#}
+          <p class="field-hint collection-name-preview" data-collection-name-preview
+             aria-live="polite" {% if not (fv.collection_name or '') %}hidden{% endif %}></p>
 
           <label for="collection_display_name">{{ t('collections.display_name') }}</label>
           <input type="text" id="collection_display_name" name="collection_display_name" value="{{ fv.collection_display_name or '' }}" placeholder="{{ t('collections.display_name_placeholder') }}" required>
